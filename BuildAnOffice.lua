@@ -117,6 +117,39 @@ local function pickValue(v)
     return tostring(v)
 end
 
+-- dropdownSelection: Multi dropdown WindUI bisa ngirim payload beda bentuk
+-- tergantung jumlah yang dipilih:
+--   1) array of strings/objects       -> {"Legendary", "Mythic"}
+--   2) set/map style                  -> {Legendary = true, Mythic = true}
+--   3) single object (1 item)         -> {Title = "Legendary"}
+--   4) bare string (1 item, non-table)-> "Legendary"
+-- Bug lama: cuma nge-handle bentuk (1) & (4), jadi pas kepilih 1 item dalam
+-- bentuk (2)/(3), "selected" jadi kosong dan filter rarity nolak semuanya.
+-- Fungsi ini nebak bentuknya dan selalu balikin set {name = true, ...} yang konsisten.
+local function dropdownSelection(v)
+    local selected = {}
+    if type(v) ~= "table" then
+        selected[pickValue(v)] = true
+        return selected
+    end
+    if v.Title or v.Name then
+        selected[pickValue(v)] = true
+        return selected
+    end
+    local hasArrayPart = false
+    for _, entry in ipairs(v) do
+        hasArrayPart = true
+        selected[pickValue(entry)] = true
+    end
+    if hasArrayPart then return selected end
+    for key, isOn in pairs(v) do
+        if isOn then
+            selected[tostring(key)] = true
+        end
+    end
+    return selected
+end
+
 local OfficeFlowBox = section(Tabs.Main, "Office Flow", "layout-dashboard")
 OfficeFlowBox:Paragraph({
     Title = "What this does",
@@ -163,15 +196,7 @@ UpgradesBox:Dropdown({
     Value = {},
     Multi = true,
     Callback = function(v)
-        local selected = {}
-        if type(v) == "table" and v[1] ~= nil then
-            for _, entry in ipairs(v) do
-                local name = pickValue(entry)
-                selected[name] = true
-            end
-        else
-            selected[pickValue(v)] = true
-        end
+        local selected = dropdownSelection(v)
         CONFIG.allowedUpgrades = selected
     end,
 })
@@ -216,15 +241,7 @@ WorkerBox:Dropdown({
     Value = RARITY_NAMES,
     Multi = true,
     Callback = function(v)
-        local selected = {}
-        if type(v) == "table" and v[1] ~= nil then
-            for _, entry in ipairs(v) do
-                local name = pickValue(entry)
-                selected[name] = true
-            end
-        else
-            selected[pickValue(v)] = true
-        end
+        local selected = dropdownSelection(v)
         CONFIG.allowedRarities = selected
     end,
 })
@@ -273,14 +290,7 @@ DeskBox:Dropdown({
     Value = {},
     Multi = true,
     Callback = function(v)
-        local selected = {}
-        if type(v) == "table" and v[1] ~= nil then
-            for _, entry in ipairs(v) do
-                selected[pickValue(entry)] = true
-            end
-        else
-            selected[pickValue(v)] = true
-        end
+        local selected = dropdownSelection(v)
         CONFIG.allowedDeskRarities = selected
     end,
 })
@@ -309,14 +319,7 @@ PlaceDeskBox:Dropdown({
     Value = {},
     Multi = true,
     Callback = function(v)
-        local selected = {}
-        if type(v) == "table" and v[1] ~= nil then
-            for _, entry in ipairs(v) do
-                selected[pickValue(entry)] = true
-            end
-        else
-            selected[pickValue(v)] = true
-        end
+        local selected = dropdownSelection(v)
         CONFIG.allowedPlaceDeskRarities = selected
     end,
 })
@@ -345,14 +348,7 @@ DecorBox:Dropdown({
     Value = {},
     Multi = true,
     Callback = function(v)
-        local selected = {}
-        if type(v) == "table" and v[1] ~= nil then
-            for _, entry in ipairs(v) do
-                selected[pickValue(entry)] = true
-            end
-        else
-            selected[pickValue(v)] = true
-        end
+        local selected = dropdownSelection(v)
         CONFIG.allowedDecorRarities = selected
     end,
 })
@@ -381,14 +377,7 @@ PlaceDecorBox:Dropdown({
     Value = {},
     Multi = true,
     Callback = function(v)
-        local selected = {}
-        if type(v) == "table" and v[1] ~= nil then
-            for _, entry in ipairs(v) do
-                selected[pickValue(entry)] = true
-            end
-        else
-            selected[pickValue(v)] = true
-        end
+        local selected = dropdownSelection(v)
         CONFIG.allowedPlaceDecorRarities = selected
     end,
 })
