@@ -4,7 +4,7 @@
 -- LogicBAO.lua, jadi file ini tetap pendek walau fiturnya banyak.
 -- ============================================================
 local HUB_NAME = "Build An Office"
-local VERSION  = "v1.1 Rebirth"
+local VERSION  = "v1.0 Rebirth"
 
 if _G.BUILDANOFFICE_Unload then pcall(_G.BUILDANOFFICE_Unload) end
 
