@@ -331,10 +331,11 @@ local function notifyWorkerNotEnoughCash(jobName, rName, price)
     local lastNotified = workerCashNotifiedAt[jobName] or 0
     if os.clock() - lastNotified >= WORKER_CASH_NOTIFY_COOLDOWN then
         workerCashNotifiedAt[jobName] = os.clock()
+        local cash = getCash()
         pcall(function()
             WindUI:Notify({
                 Title = "Not enough cash",
-                Content = "Found a " .. rName .. " (" .. jobName .. ") worth hiring, need " .. price .. " cash. Pausing rolls until you can afford it.",
+                Content = "Found a " .. rName .. " (" .. jobName .. "), need " .. price .. " cash (you have " .. cash .. "). Pausing rolls until you can afford it.",
                 Icon = "circle-dollar-sign",
                 Duration = 3,
             })
@@ -983,10 +984,11 @@ local function notifyNotEnoughCash(entry)
     local lastNotified = notEnoughCashNotifiedAt[entry.model.Name] or 0
     if os.clock() - lastNotified >= NOT_ENOUGH_CASH_NOTIFY_COOLDOWN then
         notEnoughCashNotifiedAt[entry.model.Name] = os.clock()
+        local cash = getCash()
         pcall(function()
             WindUI:Notify({
                 Title = "Not enough cash",
-                Content = "Can't afford " .. entry.model.Name .. " (" .. entry.rarity .. ") yet. Time to grind harder!",
+                Content = "Can't afford " .. entry.model.Name .. " (" .. entry.rarity .. ") yet - need " .. tostring(entry.price) .. ", you have " .. cash .. ". Time to grind harder!",
                 Icon = "circle-dollar-sign",
                 Duration = 3,
             })
