@@ -22,10 +22,29 @@ if _G.MYGUNSTORE_Unload then pcall(_G.MYGUNSTORE_Unload) end
 
 pcall(function() setclipboard(YT_LINK) end)
 
-local ok, WindUI = pcall(function()
-    return loadstring(game:HttpGet("https://raw.githubusercontent.com/YTRANSBLOX/RANSBLOX-SCRIPT/refs/heads/main/maingui.lua"))()
-end)
-if not ok or not WindUI then return end
+local WINDUI_URL = "https://raw.githubusercontent.com/YTRANSBLOX/RANSBLOX-SCRIPT/refs/heads/main/maingui.lua"
+
+local httpOk, httpBody = pcall(game.HttpGet, game, WINDUI_URL)
+if not httpOk then
+    warn("[MyGunStore] HttpGet gagal (cek koneksi/VPN/firewall): " .. tostring(httpBody))
+    return
+end
+if type(httpBody) ~= "string" or #httpBody == 0 then
+    warn("[MyGunStore] HttpGet balikin response kosong -- kemungkinan diblokir jaringan/VPN atau URL-nya mati")
+    return
+end
+
+local compileOk, compileResult = pcall(loadstring, httpBody)
+if not compileOk or type(compileResult) ~= "function" then
+    warn("[MyGunStore] loadstring gagal compile maingui.lua: " .. tostring(compileResult))
+    return
+end
+
+local ok, WindUI = pcall(compileResult)
+if not ok or not WindUI then
+    warn("[MyGunStore] maingui.lua jalan tapi gagal/return nil: " .. tostring(WindUI))
+    return
+end
 
 -- =====================================================================
 -- GAME (My Gun Store)
@@ -36,34 +55,77 @@ local Players = game:GetService("Players")
 local ReplicatedStorage = game:GetService("ReplicatedStorage")
 local HttpService = game:GetService("HttpService")
 local LocalPlayer = Players.LocalPlayer
-local Prices = require(ReplicatedStorage.GunAssembly.Prices)
+
+-- ---------------------------------------------------------------------
+-- DEPENDENCY LOADER -- tiap item (WaitForChild / require) dibungkus pcall +
+-- timeout 10s, dan kalau gagal langsung warn() SPESIFIK item mana yang
+-- hilang (path + nama), terus abort. Tanpa ini, satu WaitForChild yang
+-- nyangkut/instance hilang bikin SELURUH script mati mendadak tanpa jejak
+-- (persis kasus "GUI gak muncul, console kosong").
+-- ---------------------------------------------------------------------
+local depFatal = false
+
+local function waitDep(parent, name, label)
+    if depFatal then return nil end
+    local okW, inst = pcall(function() return parent:WaitForChild(name, 10) end)
+    if not okW then
+        warn(("[MyGunStore] Dependency ERROR (%s): WaitForChild('%s') threw: %s"):format(label, name, tostring(inst)))
+        depFatal = true
+        return nil
+    end
+    if not inst then
+        warn(("[MyGunStore] Dependency MISSING (%s): '%s' tidak ditemukan dalam 10s -- game mungkin update/path berubah"):format(label, name))
+        depFatal = true
+        return nil
+    end
+    return inst
+end
+
+local function requireDep(inst, label)
+    if depFatal or not inst then return nil end
+    local okR, mod = pcall(require, inst)
+    if not okR then
+        warn(("[MyGunStore] Dependency ERROR (%s): require('%s') gagal: %s"):format(label, inst.Name, tostring(mod)))
+        depFatal = true
+        return nil
+    end
+    return mod
+end
+
+local Prices = requireDep(waitDep(ReplicatedStorage, "GunAssembly", "GunAssembly") and ReplicatedStorage.GunAssembly:WaitForChild("Prices", 10), "Prices")
 
 -- dependencies buat Auto Paint
-local GunAssembly = ReplicatedStorage:WaitForChild("GunAssembly")
-local Skins = require(GunAssembly:WaitForChild("Skins"))
-local PaintSkin = GunAssembly:WaitForChild("PaintSkin")
+local GunAssembly = waitDep(ReplicatedStorage, "GunAssembly", "GunAssembly")
+local Skins = requireDep(waitDep(GunAssembly, "Skins", "Skins"), "Skins")
+local PaintSkin = waitDep(GunAssembly, "PaintSkin", "PaintSkin")
 
 -- dependencies buat Auto Attachment
-local Attachments = require(GunAssembly:WaitForChild("Attachments"))
-local ApplyAttachment = GunAssembly:WaitForChild("ApplyAttachment")
-local RemoveAttachment = GunAssembly:WaitForChild("RemoveAttachment")
+local Attachments = requireDep(waitDep(GunAssembly, "Attachments", "Attachments"), "Attachments")
+local ApplyAttachment = waitDep(GunAssembly, "ApplyAttachment", "ApplyAttachment")
+local RemoveAttachment = waitDep(GunAssembly, "RemoveAttachment", "RemoveAttachment")
 
 -- dependencies buat Auto Roll Attachment
-local RollAttachment = GunAssembly:WaitForChild("RollAttachment")
+local RollAttachment = waitDep(GunAssembly, "RollAttachment", "RollAttachment")
 
 -- dependencies buat Auto Display
-local DisplayGun = GunAssembly:WaitForChild("DisplayGun")
+local DisplayGun = waitDep(GunAssembly, "DisplayGun", "DisplayGun")
 
 -- dependencies buat Auto Collect Cash (confirmed via Tier 3 decomp
 -- SettingsClient: DartsAction:InvokeServer("setting", key, value) adalah
 -- remote umum buat semua setting, bukan cuma darts)
-local DartsAction = ReplicatedStorage:WaitForChild("FoamDarts"):WaitForChild("DartsAction")
+local FoamDarts = waitDep(ReplicatedStorage, "FoamDarts", "FoamDarts")
+local DartsAction = waitDep(FoamDarts, "DartsAction", "DartsAction")
 
 -- dependencies buat Auto Order crate flow (sealing/delivery/paid). Di-require
 -- SEKALI di sini, dipake bareng getToyCrate/getCrateLoadPrompt -- sebelumnya
 -- di-require ulang tiap attempt, boros
-local Plots = require(ReplicatedStorage:WaitForChild("Plots"))
-local CrateAction = ReplicatedStorage:WaitForChild("CrateAction")
+local Plots = requireDep(waitDep(ReplicatedStorage, "Plots", "Plots"), "Plots")
+local CrateAction = waitDep(ReplicatedStorage, "CrateAction", "CrateAction")
+
+if depFatal then
+    warn("[MyGunStore] Satu atau lebih dependency gagal dimuat (lihat pesan di atas). Script dihentikan sebelum GUI dibuat.")
+    return
+end
 
 local function money(n)
     n = math.floor(tonumber(n) or 0)
@@ -1704,6 +1766,8 @@ WindUI:AddTheme({
     SliderThumb = Color3.fromHex("#FFFFFF"),
 })
 
+print("[MyGunStore] Checkpoint: dependencies OK, membuat window...")
+
 local Window = WindUI:CreateWindow({
     Title = HUB_NAME,
     Author = "Ransblox Scripts",
@@ -2142,6 +2206,8 @@ DangerBox:Button({
 })
 
 Tabs.Misc:Paragraph({ Title = HUB_NAME, Desc = "Made by Ransblox Scripts - " .. VERSION })
+
+print("[MyGunStore] Checkpoint: GUI selesai dibuat, script fully loaded.")
 
 -- auto-save: register the Flag'd dropdowns + autoload last saved values
 if Window.Folder and Window.ConfigManager then
