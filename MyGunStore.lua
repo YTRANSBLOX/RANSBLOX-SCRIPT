@@ -22,27 +22,11 @@ if _G.MYGUNSTORE_Unload then pcall(_G.MYGUNSTORE_Unload) end
 
 pcall(function() setclipboard(YT_LINK) end)
 
-local WINDUI_URL = "https://raw.githubusercontent.com/YTRANSBLOX/RANSBLOX-SCRIPT/refs/heads/main/maingui.lua"
-
-local httpOk, httpBody = pcall(game.HttpGet, game, WINDUI_URL)
-if not httpOk then
-    warn("[MyGunStore] HttpGet gagal (cek koneksi/VPN/firewall): " .. tostring(httpBody))
-    return
-end
-if type(httpBody) ~= "string" or #httpBody == 0 then
-    warn("[MyGunStore] HttpGet balikin response kosong -- kemungkinan diblokir jaringan/VPN atau URL-nya mati")
-    return
-end
-
-local compileOk, compileResult = pcall(loadstring, httpBody)
-if not compileOk or type(compileResult) ~= "function" then
-    warn("[MyGunStore] loadstring gagal compile maingui.lua: " .. tostring(compileResult))
-    return
-end
-
-local ok, WindUI = pcall(compileResult)
+local ok, WindUI = pcall(function()
+    return loadstring(game:HttpGet("https://raw.githubusercontent.com/YTRANSBLOX/RANSBLOX-SCRIPT/refs/heads/main/maingui.lua"))()
+end)
 if not ok or not WindUI then
-    warn("[MyGunStore] maingui.lua jalan tapi gagal/return nil: " .. tostring(WindUI))
+    warn("[MyGunStore] Gagal load WindUI (maingui.lua): " .. tostring(WindUI) .. " -- cek koneksi/VPN/firewall")
     return
 end
 
@@ -56,74 +40,57 @@ local ReplicatedStorage = game:GetService("ReplicatedStorage")
 local HttpService = game:GetService("HttpService")
 local LocalPlayer = Players.LocalPlayer
 
--- ---------------------------------------------------------------------
--- DEPENDENCY LOADER -- tiap item (WaitForChild / require) dibungkus pcall +
--- timeout 10s, dan kalau gagal langsung warn() SPESIFIK item mana yang
--- hilang (path + nama), terus abort. Tanpa ini, satu WaitForChild yang
--- nyangkut/instance hilang bikin SELURUH script mati mendadak tanpa jejak
--- (persis kasus "GUI gak muncul, console kosong").
--- ---------------------------------------------------------------------
-local depFatal = false
-
-local function waitDep(parent, name, label)
-    if depFatal then return nil end
-    local okW, inst = pcall(function() return parent:WaitForChild(name, 10) end)
-    if not okW then
-        warn(("[MyGunStore] Dependency ERROR (%s): WaitForChild('%s') threw: %s"):format(label, name, tostring(inst)))
-        depFatal = true
-        return nil
-    end
-    if not inst then
-        warn(("[MyGunStore] Dependency MISSING (%s): '%s' tidak ditemukan dalam 10s -- game mungkin update/path berubah"):format(label, name))
-        depFatal = true
-        return nil
-    end
-    return inst
+-- FIX: sebelumnya "require(ReplicatedStorage.GunAssembly.Prices)" diakses via
+-- dot notation LANGSUNG, SEBELUM GunAssembly:WaitForChild di bawah -- kalau
+-- replikasi instance GunAssembly belum nyampe pas baris ini jalan, throw
+-- error "GunAssembly is not a valid member of ReplicatedStorage" di baris
+-- paling atas, sebelum warn/print apa pun kepanggil -- makanya kerasa "mati
+-- diem-diem". GunAssembly di-resolve SEKALI di sini pakai WaitForChild +
+-- timeout 10s + warn kalau gagal, semua turunannya pakai variabel ini.
+local GunAssembly = ReplicatedStorage:WaitForChild("GunAssembly", 10)
+if not GunAssembly then
+    warn("[MyGunStore] GunAssembly tidak ketemu dalam 10 detik -- game mungkin belum sempat replicate / path berubah. Script dihentikan.")
+    return
 end
-
-local function requireDep(inst, label)
-    if depFatal or not inst then return nil end
-    local okR, mod = pcall(require, inst)
-    if not okR then
-        warn(("[MyGunStore] Dependency ERROR (%s): require('%s') gagal: %s"):format(label, inst.Name, tostring(mod)))
-        depFatal = true
-        return nil
-    end
-    return mod
-end
-
-local Prices = requireDep(waitDep(ReplicatedStorage, "GunAssembly", "GunAssembly") and ReplicatedStorage.GunAssembly:WaitForChild("Prices", 10), "Prices")
+local Prices = require(GunAssembly:WaitForChild("Prices", 10))
 
 -- dependencies buat Auto Paint
-local GunAssembly = waitDep(ReplicatedStorage, "GunAssembly", "GunAssembly")
-local Skins = requireDep(waitDep(GunAssembly, "Skins", "Skins"), "Skins")
-local PaintSkin = waitDep(GunAssembly, "PaintSkin", "PaintSkin")
+local Skins = require(GunAssembly:WaitForChild("Skins", 10))
+local PaintSkin = GunAssembly:WaitForChild("PaintSkin", 10)
 
 -- dependencies buat Auto Attachment
-local Attachments = requireDep(waitDep(GunAssembly, "Attachments", "Attachments"), "Attachments")
-local ApplyAttachment = waitDep(GunAssembly, "ApplyAttachment", "ApplyAttachment")
-local RemoveAttachment = waitDep(GunAssembly, "RemoveAttachment", "RemoveAttachment")
+local Attachments = require(GunAssembly:WaitForChild("Attachments", 10))
+local ApplyAttachment = GunAssembly:WaitForChild("ApplyAttachment", 10)
+local RemoveAttachment = GunAssembly:WaitForChild("RemoveAttachment", 10)
 
 -- dependencies buat Auto Roll Attachment
-local RollAttachment = waitDep(GunAssembly, "RollAttachment", "RollAttachment")
+local RollAttachment = GunAssembly:WaitForChild("RollAttachment", 10)
 
 -- dependencies buat Auto Display
-local DisplayGun = waitDep(GunAssembly, "DisplayGun", "DisplayGun")
+local DisplayGun = GunAssembly:WaitForChild("DisplayGun", 10)
 
 -- dependencies buat Auto Collect Cash (confirmed via Tier 3 decomp
 -- SettingsClient: DartsAction:InvokeServer("setting", key, value) adalah
 -- remote umum buat semua setting, bukan cuma darts)
-local FoamDarts = waitDep(ReplicatedStorage, "FoamDarts", "FoamDarts")
-local DartsAction = waitDep(FoamDarts, "DartsAction", "DartsAction")
+local FoamDarts = ReplicatedStorage:WaitForChild("FoamDarts", 10)
+local DartsAction = FoamDarts and FoamDarts:WaitForChild("DartsAction", 10)
+if not DartsAction then
+    warn("[MyGunStore] FoamDarts/DartsAction tidak ketemu dalam 10 detik. Script dihentikan.")
+    return
+end
 
 -- dependencies buat Auto Order crate flow (sealing/delivery/paid). Di-require
 -- SEKALI di sini, dipake bareng getToyCrate/getCrateLoadPrompt -- sebelumnya
 -- di-require ulang tiap attempt, boros
-local Plots = requireDep(waitDep(ReplicatedStorage, "Plots", "Plots"), "Plots")
-local CrateAction = waitDep(ReplicatedStorage, "CrateAction", "CrateAction")
-
-if depFatal then
-    warn("[MyGunStore] Satu atau lebih dependency gagal dimuat (lihat pesan di atas). Script dihentikan sebelum GUI dibuat.")
+local PlotsModule = ReplicatedStorage:WaitForChild("Plots", 10)
+if not PlotsModule then
+    warn("[MyGunStore] Plots module tidak ketemu dalam 10 detik. Script dihentikan.")
+    return
+end
+local Plots = require(PlotsModule)
+local CrateAction = ReplicatedStorage:WaitForChild("CrateAction", 10)
+if not CrateAction then
+    warn("[MyGunStore] CrateAction tidak ketemu dalam 10 detik. Script dihentikan.")
     return
 end
 
@@ -406,7 +373,7 @@ end
 local function waitForBuildResult(timeoutSec)
     local done = false
     local conn
-    conn = ReplicatedStorage.GunAssembly.BuildResult.OnClientEvent:Connect(function()
+    conn = GunAssembly.BuildResult.OnClientEvent:Connect(function()
         done = true
     end)
 
@@ -1522,6 +1489,10 @@ task.spawn(function()
         return ok and success == true
     end
 
+    -- FIX: section ini sebelumnya manggil autoOrderEnabled/updateOrderStatus,
+    -- dua-duanya gak pernah didefinisiin di script ini -- dipatchin manggil
+    -- autoAcceptCallEnabled/updateAcceptCallStatus, konsisten sama toggle
+    -- "Auto Accept Call" yang beneran ada
     local function onBulkOrderStateChanged()
         if not autoAcceptCallEnabled then return end -- Auto Accept Call toggle-nya sendiri
         local state = BulkOrderCall:GetAttribute("State")
@@ -1654,6 +1625,12 @@ end
 -- waitForBuildResult) baru jalan. Paint/Attach/Display/Roll/Seal/Collect
 -- Payment aman tetep di loop utama karena masing-masing udah SATU attempt
 -- pendek per panggilan, bukan nunggu hasil server lama, dan gak nyentuh bench.
+--
+-- FIX: sebelumnya loop ini manggil autoOrderEnabled/spawnOrderAttempt, yang
+-- gak pernah didefinisiin -- dipatchin manggil 3 toggle order yang beneran
+-- ada (autoFulfillEnabled/autoSealEnabled/autoCollectPaymentEnabled). Auto
+-- Accept Call gak perlu polling di sini -- dia event-driven lewat
+-- GetAttributeChangedSignal di atas.
 ----------------------------------------------------------------
 local benchBusy = false
 
@@ -1766,8 +1743,6 @@ WindUI:AddTheme({
     SliderThumb = Color3.fromHex("#FFFFFF"),
 })
 
-print("[MyGunStore] Checkpoint: dependencies OK, membuat window...")
-
 local Window = WindUI:CreateWindow({
     Title = HUB_NAME,
     Author = "Ransblox Scripts",
@@ -1799,6 +1774,8 @@ local Window = WindUI:CreateWindow({
 Window:Tag({ Title = VERSION, Icon = "youtube", Color = Color3.fromHex("#FF8200"), Border = true })
 Window:Tag({ Title = "FREE", Icon = "badge-check", Color = Color3.fromHex("#22C55E"), Border = true })
 
+-- FIX: nambahin Tabs.Order -- sebelumnya cuma Home/Main/Misc, padahal GUI di
+-- bawah butuh tab ini buat naruh 4 toggle order yang dipecah
 local Tabs = {}
 Tabs.Home  = Window:Tab({ Title = "Home",  Icon = icon("house", "home"),         IconColor = Color3.fromHex("#FF8200"), IconShape = "Circle" })
 Tabs.Auto  = Window:Tab({ Title = "Main",  Icon = icon("wrench", "hammer", "house"), IconColor = Color3.fromHex("#FF8200"), IconShape = "Circle" })
@@ -2031,7 +2008,7 @@ AutoCollectTillBox:Toggle({
     end,
 })
 
--- ===== ORDER TAB =====
+-- ===== ORDER TAB (4 toggle terpisah, bukan satu "Auto Order") =====
 local AutoAcceptCallBox = section(Tabs.Order, "Auto Accept Call", "phone")
 
 local AutoAcceptCallStatusP = AutoAcceptCallBox:Paragraph({
@@ -2173,6 +2150,8 @@ ConfigGroup:Button({
 })
 
 -- ===== UNLOAD =====
+-- FIX: sebelumnya cuma reset autoOrderEnabled (gak pernah ada) -- sekarang
+-- reset ke-4 toggle order yang beneran ada
 local function unload()
     if _G.MYGUNSTORE_Unloaded == Window then return end
     _G.MYGUNSTORE_Unloaded = Window
@@ -2206,8 +2185,6 @@ DangerBox:Button({
 })
 
 Tabs.Misc:Paragraph({ Title = HUB_NAME, Desc = "Made by Ransblox Scripts - " .. VERSION })
-
-print("[MyGunStore] Checkpoint: GUI selesai dibuat, script fully loaded.")
 
 -- auto-save: register the Flag'd dropdowns + autoload last saved values
 if Window.Folder and Window.ConfigManager then
