@@ -904,11 +904,12 @@ local AutoOrder = {
     fulfillStatus = "Stopped",
     setFulfillStatus = function() end,
 
-    sealEnabled = false,
+    -- Digabung jadi 1 toggle: ternyata Seal & Collect itu satu alur
+    -- berurutan (seal/ship dulu baru collect), bukan 2 fitur independen.
+    -- Nyalain cuma salah satu doang bikin state-nya gak ke-trigger bener.
+    sealAndCollectEnabled = false,
     sealStatus = "Stopped",
     setSealStatus = function() end,
-
-    collectPaymentEnabled = false,
     collectPaymentStatus = "Stopped",
     setCollectPaymentStatus = function() end,
 
@@ -1034,6 +1035,25 @@ function AutoOrder.getCratePrompt(toyCrate)
     return frame and frame:FindFirstChild("CratePrompt")
 end
 
+-- FIX (terbukti via standalone test): jangan fire prompt begitu nyampe
+-- lokasi -- box/animasi crate butuh waktu buat "turun"/siap dulu. Poll
+-- CratePrompt.Enabled sampe true (bukan nunggu attribute Phase string
+-- yang ternyata gak reliable), baru fire. Pake data yang udah ada,
+-- bukan nebak attribute loading baru.
+function AutoOrder.waitForCratePromptReady(toyCrate, timeoutSec)
+    timeoutSec = timeoutSec or 6
+    local elapsed = 0
+    while elapsed < timeoutSec do
+        local prompt = AutoOrder.getCratePrompt(toyCrate)
+        if prompt and prompt.Enabled then
+            return prompt
+        end
+        task.wait(0.2)
+        elapsed += 0.2
+    end
+    return AutoOrder.getCratePrompt(toyCrate)
+end
+
 function AutoOrder.leaveCrateUI()
     local crateUI = LocalPlayer.PlayerGui:FindFirstChild("CrateUI")
     if not crateUI then return false end
@@ -1046,6 +1066,12 @@ function AutoOrder.leaveCrateUI()
     return false
 end
 
+-- FIX: crateFiredFor cuma di-"lock" kalau prompt beneran ketemu & difire
+-- di attempt ini. Versi lama nge-assign crateFiredFor = fireKey SEBELUM
+-- tau hasil InvokeServer-nya sukses/gagal -- kalau invoke ditolak server
+-- (misal server belum nganggep minigame selesai), attempt berikutnya
+-- dengan fireKey yang sama persis (BulkOrderSave attribute belum berubah)
+-- bakal skip fire prompt lagi selama-lamanya -> macet diem di situ.
 function AutoOrder.doOneCrateActionAttempt(actionPhase)
     local action = (actionPhase == "sealing") and "close" or (actionPhase == "delivery") and "open" or nil
     if not action then
@@ -1065,13 +1091,14 @@ function AutoOrder.doOneCrateActionAttempt(actionPhase)
     end
 
     local fireKey = actionPhase .. ":" .. tostring(LocalPlayer:GetAttribute("BulkOrderSave"))
+    local firedThisAttempt = false
     if AutoOrder.crateFiredFor ~= fireKey then
-        local prompt = AutoOrder.getCratePrompt(toyCrate)
+        local prompt = AutoOrder.waitForCratePromptReady(toyCrate, 6)
         if prompt then
             pcall(fireproximityprompt, prompt)
             task.wait(0.5)
+            firedThisAttempt = true
         end
-        AutoOrder.crateFiredFor = fireKey
     end
 
     local okI, success = pcall(function()
@@ -1086,6 +1113,14 @@ function AutoOrder.doOneCrateActionAttempt(actionPhase)
         return true
     end
 
+    -- Invoke gagal: cuma "lock" fireKey ini kalau kita beneran berhasil
+    -- fire prompt-nya attempt ini. Kalau prompt gak ketemu sama sekali
+    -- (nil), reset ke nil biar attempt berikutnya nyoba fire lagi juga.
+    if firedThisAttempt then
+        AutoOrder.crateFiredFor = fireKey
+    else
+        AutoOrder.crateFiredFor = nil
+    end
     AutoOrder.updateSealStatus(("Invoke '%s' failed/rejected"):format(action))
     return false
 end
@@ -1232,6 +1267,12 @@ function AutoOrder.doOneFulfillAttempt()
     end
 end
 
+-- FIX (terbukti via standalone test): Phase string dari BulkOrderSave
+-- TIDAK RELIABLE -- order bisa Loaded==Count tapi Phase masih "load"
+-- selamanya (gak auto pindah ke "sealing"). Jangan gantungin logic ke
+-- string phase itu lagi. Cukup cek Loaded >= Count buat nganggep order
+-- siap diseal; detail "udah siap diinteract apa belum" dihandle di
+-- waitForCratePromptReady (poll CratePrompt.Enabled), bukan di sini.
 function AutoOrder.doOneSealAttempt()
     local order = AutoOrder.getBulkOrder()
     if not order then
@@ -1240,13 +1281,16 @@ function AutoOrder.doOneSealAttempt()
         return
     end
 
+    local loaded, count = order.Loaded or 0, order.Count or 0
     local phase = order.Phase
-    if phase == "sealing" or phase == "delivery" or phase == "shipped" then
-        local actionPhase = (phase == "shipped") and "delivery" or phase
-        AutoOrder.handleCratePhaseWithCooldown(actionPhase)
+
+    if phase == "delivery" or phase == "shipped" then
+        AutoOrder.handleCratePhaseWithCooldown("delivery")
+    elseif phase == "sealing" or (count > 0 and loaded >= count) then
+        AutoOrder.handleCratePhaseWithCooldown("sealing")
     else
         AutoOrder.crateNextRetryAt = 0
-        AutoOrder.updateSealStatus("Phase: " .. tostring(phase) .. " (not seal-ready)")
+        AutoOrder.updateSealStatus(("Loading order (%d/%d)"):format(loaded, count))
     end
 end
 
@@ -1258,6 +1302,14 @@ function AutoOrder.doOneCollectPaymentAttempt()
 
     AutoOrder.doOneCrateCollectAttempt()
     AutoOrder.collectNextRetryAt = os.clock() + AutoOrder.CRATE_ACTION_COOLDOWN
+end
+
+-- Gabungan seal + collect dalam 1 attempt: seal dulu (kalau order udah
+-- penuh), lalu coba collect juga di cycle yang sama. Dua-duanya emang
+-- satu alur berurutan, bukan 2 fitur yang bisa jalan sendiri-sendiri.
+function AutoOrder.doOneSealAndCollectAttempt()
+    AutoOrder.doOneSealAttempt()
+    AutoOrder.doOneCollectPaymentAttempt()
 end
 
 task.spawn(function()
@@ -1394,17 +1446,17 @@ local AutoUpgrade = {
     toolEnabled = false,
     toolStatus = "Stopped",
     setToolStatus = function() end,
-    toolExcluded = {}, -- [toolId] = true kalau user matiin kategori ini di dropdown
+    toolExcluded = {},
 
     shopEnabled = false,
     shopStatus = "Stopped",
     setShopStatus = function() end,
-    shopExcluded = {}, -- [upgradeId] = true kalau user matiin kategori ini di dropdown
+    shopExcluded = {},
 
     staffEnabled = false,
     staffStatus = "Stopped",
     setStaffStatus = function() end,
-    staffExcluded = {}, -- [staffId] = true kalau user matiin staff ini di dropdown
+    staffExcluded = {},
 
     UPGRADE_CALL_COOLDOWN = 0.25,
     toolNextRetryAt = 0,
@@ -1436,7 +1488,6 @@ function AutoUpgrade.updateStaffStatus(text)
     end
 end
 
--- Semua tool yang masih punya level tersisa & belum di-exclude user.
 function AutoUpgrade.upgradableToolList()
     local list = {}
     for _, tool in ipairs(AutoUpgrade.ToolUpgradesCfg.List) do
@@ -1460,8 +1511,6 @@ function AutoUpgrade.doOneToolAttempt()
         return
     end
 
-    -- Coba satu-satu: kalau satu gagal (misal cash kurang), lanjut ke
-    -- kandidat berikutnya yang lebih murah, jangan langsung stop semuanya.
     for _, tool in ipairs(candidates) do
         local okI, success = pcall(function()
             return AutoUpgrade.UpgradeTool:InvokeServer(tool.Id)
@@ -1477,8 +1526,6 @@ function AutoUpgrade.doOneToolAttempt()
     AutoUpgrade.toolEnabled = false
 end
 
--- Semua upgrade yang masih punya level tersisa & belum di-exclude user,
--- urut sesuai List (buat UI dropdown / listing, bukan buat nentuin giliran).
 function AutoUpgrade.upgradableShopList()
     local list = {}
     for _, upgrade in ipairs(AutoUpgrade.ShopUpgradesCfg.List) do
@@ -1502,13 +1549,6 @@ function AutoUpgrade.doOneShopAttempt()
         return
     end
 
-    -- Server bisa nolak karena 3 alasan beda (lihat TabletClient decompile):
-    -- "far" (kejauhan dari lokasi upgrade), "darts" (currency kedua kurang,
-    -- bukan cuma Cash), atau alasan lain / cash kurang (default).
-    -- "far" artinya SEMUA kategori bakal gagal juga (posisi sama), jadi
-    -- langsung stop loop & kasih status yang jelas -- jangan buang2 call
-    -- ke semua kandidat kalau penyebabnya emang posisi.
-    -- "darts"/lainnya spesifik per-kategori, jadi lanjut ke kandidat berikutnya.
     local lastReason = "Can't upgrade"
     for _, upgrade in ipairs(candidates) do
         local okI, success, reason = pcall(function()
@@ -1523,7 +1563,7 @@ function AutoUpgrade.doOneShopAttempt()
             lastReason = reason == "far" and "far"
                 or (reason == "darts" and "darts" or "Can't upgrade")
             if reason == "far" then
-                break -- semua kategori di plot yang sama, percuma lanjut
+                break
             end
         end
     end
@@ -1535,8 +1575,6 @@ function AutoUpgrade.doOneShopAttempt()
     AutoUpgrade.shopEnabled = false
 end
 
--- Semua {staffId, skillId} yang masih bisa di-train & staff-nya belum
--- di-exclude user (hired + skill belum max level).
 function AutoUpgrade.upgradableStaffSkillList()
     local list = {}
     for _, staff in ipairs(AutoUpgrade.StaffTrainingCfg.List) do
@@ -1563,8 +1601,6 @@ function AutoUpgrade.doOneStaffAttempt()
         return
     end
 
-    -- Coba satu-satu: kalau satu gagal (misal cash kurang), lanjut ke
-    -- kandidat berikutnya yang lebih murah, jangan langsung stop semuanya.
     for _, cand in ipairs(candidates) do
         local okI, success = pcall(function()
             return AutoUpgrade.TrainStaff:InvokeServer(cand.staffId, cand.skillId)
@@ -1580,10 +1616,6 @@ function AutoUpgrade.doOneStaffAttempt()
     AutoUpgrade.staffEnabled = false
 end
 
--- dependencies di-load lazy & dibungkus pcall: kalau GunAssembly/StandShop
--- beda struktur di game ini, ketiga toggle tetep nolak enable secara aman
--- (lewat guard di startToolUpgrades/dll) daripada bikin seluruh script
--- gagal load gara-gara satu WaitForChild yang nyangkut
 local okUpgradeDeps, upgradeDepsErr = pcall(function()
     local StandShop = ReplicatedStorage:WaitForChild("StandShop")
     AutoUpgrade.ToolUpgradesCfg = require(GunAssembly:WaitForChild("ToolUpgrades"))
@@ -1624,33 +1656,36 @@ end
 local function runMasterCycle()
     while alive do
         if AutoBuild.enabled or AutoPaint.enabled or AutoAttach.enabled or AutoRoll.enabled
-            or AutoDisplay.enabled or AutoOrder.fulfillEnabled or AutoOrder.sealEnabled
-            or AutoOrder.collectPaymentEnabled or AutoCollectTill.enabled
+            or AutoDisplay.enabled or AutoOrder.fulfillEnabled or AutoOrder.sealAndCollectEnabled
+            or AutoCollectTill.enabled
             or AutoUpgrade.toolEnabled or AutoUpgrade.shopEnabled or AutoUpgrade.staffEnabled then
-            local fulfilling = AutoOrder.isFulfilling()
-            if AutoBuild.enabled and not fulfilling then spawnBuildAttempt() end
+
             if AutoOrder.fulfillEnabled then spawnFulfillAttempt() end
-            if AutoPaint.enabled and not fulfilling then AutoPaint.doOneAttempt() end
-            if AutoAttach.enabled and not fulfilling then AutoAttach.doOneAttempt() end
-            if AutoOrder.sealEnabled then AutoOrder.doOneSealAttempt() end
-            if AutoOrder.collectPaymentEnabled then AutoOrder.doOneCollectPaymentAttempt() end
-            if AutoRoll.enabled and os.clock() >= AutoRoll.nextRollAt then
+
+            local busy = Shared.benchBusy
+
+            if AutoBuild.enabled and not busy then spawnBuildAttempt() end
+            if AutoPaint.enabled and not busy then AutoPaint.doOneAttempt() end
+            if AutoAttach.enabled and not busy then AutoAttach.doOneAttempt() end
+            if AutoOrder.sealAndCollectEnabled and not busy then AutoOrder.doOneSealAndCollectAttempt() end
+            if AutoRoll.enabled and not busy and os.clock() >= AutoRoll.nextRollAt then
                 local selfManaged = AutoRoll.doOneAttempt()
                 if not selfManaged then
                     AutoRoll.nextRollAt = os.clock() + AutoRoll.currentCooldown()
                 end
             end
-            if AutoDisplay.enabled and not fulfilling and os.clock() >= AutoDisplay.nextDisplayAt then
+            if AutoDisplay.enabled and not busy and os.clock() >= AutoDisplay.nextDisplayAt then
                 AutoDisplay.doOneAttempt()
                 AutoDisplay.nextDisplayAt = os.clock() + AutoDisplay.DISPLAY_RETRY_INTERVAL
             end
-            if AutoCollectTill.enabled and not Shared.benchBusy and os.clock() >= AutoCollectTill.nextCollectAt then
+            if AutoCollectTill.enabled and not busy and os.clock() >= AutoCollectTill.nextCollectAt then
                 AutoCollectTill.doOneAttempt()
                 AutoCollectTill.nextCollectAt = os.clock() + AutoCollectTill.COLLECT_RETRY_INTERVAL
             end
-            if AutoUpgrade.toolEnabled then AutoUpgrade.doOneToolAttempt() end
-            if AutoUpgrade.shopEnabled then AutoUpgrade.doOneShopAttempt() end
-            if AutoUpgrade.staffEnabled then AutoUpgrade.doOneStaffAttempt() end
+            if AutoUpgrade.toolEnabled and not busy then AutoUpgrade.doOneToolAttempt() end
+            if AutoUpgrade.shopEnabled and not busy then AutoUpgrade.doOneShopAttempt() end
+            if AutoUpgrade.staffEnabled and not busy then AutoUpgrade.doOneStaffAttempt() end
+
             task.wait(0.3)
         else
             task.wait(1)
@@ -1953,21 +1988,12 @@ AutoOrderBox:Toggle({
 })
 
 AutoOrderBox:Toggle({
-    Title = "Auto Seal Crate",
-    Desc = "Teleports, fires the crate prompt once, invokes, then leaves the crate UI.",
+    Title = "Auto Seal & Collect",
+    Desc = "Seals the crate once the order is full, then collects payment -- one flow, not two.",
     Value = false,
     Callback = function(v)
-        AutoOrder.sealEnabled = v
+        AutoOrder.sealAndCollectEnabled = v
         AutoOrder.updateSealStatus(v and "Queued" or "Stopped")
-    end,
-})
-
-AutoOrderBox:Toggle({
-    Title = "Auto Collect Payment",
-    Desc = "Collects cash once the order is paid.",
-    Value = false,
-    Callback = function(v)
-        AutoOrder.collectPaymentEnabled = v
         AutoOrder.updateCollectPaymentStatus(v and "Queued" or "Stopped")
     end,
 })
@@ -2057,9 +2083,6 @@ AutoUpgrade.setShopStatus = function(text)
     pcall(function() AutoShopUpgradeStatusP:SetDesc(text) end)
 end
 
--- Dropdown multi-select, gaya sama kayak Target Gun di Auto Build.
--- Field "Multi = true" dikonfirmasi valid di WindUI docs (Footagesus/WindUI).
--- Default: semua category ke-select (behavior lama tetep sama).
 local shopCategoryNames, shopNameToId = {}, {}
 if okUpgradeDeps then
     for _, upgrade in ipairs(AutoUpgrade.ShopUpgradesCfg.List) do
@@ -2074,7 +2097,7 @@ AutoShopUpgradeBox:Dropdown({
     Flag = "AutoShopCategories",
     Desc = "Uncheck a category to exclude it from Auto Store Upgrades.",
     Values = shopCategoryNames,
-    Value = shopCategoryNames, -- semua ke-select by default
+    Value = shopCategoryNames,
     Multi = true,
     Callback = function(selected)
         local selectedSet = {}
@@ -2160,7 +2183,6 @@ AutoStaffTrainingBox:Toggle({
     end,
 })
 
--- ===== MISC TAB =====
 local UIBox = UI.section(Tabs.Misc, "Interface", "palette")
 
 UIBox:Toggle({
@@ -2229,8 +2251,7 @@ local function unload()
     AutoDisplay.enabled = false
     AutoOrder.acceptCallEnabled = false
     AutoOrder.fulfillEnabled = false
-    AutoOrder.sealEnabled = false
-    AutoOrder.collectPaymentEnabled = false
+    AutoOrder.sealAndCollectEnabled = false
     AutoCollectTill.enabled = false
     AutoUpgrade.toolEnabled = false
     AutoUpgrade.shopEnabled = false
