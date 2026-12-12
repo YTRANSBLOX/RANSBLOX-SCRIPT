@@ -32,9 +32,12 @@ end
 local Players = game:GetService("Players")
 local queueFn = queue_on_teleport or (syn and syn.queue_on_teleport) or (fluxus and fluxus.queue_on_teleport)
 
+local queuedOnce = false
 local function queueSelf()
+	if queuedOnce then return false, "Already queued for this teleport" end
 	if not queueFn then return false, "Executor has no queue_on_teleport" end
 	if SCRIPT_URL == "" then return false, "SCRIPT_URL is empty" end
+	queuedOnce = true
 	queueFn(('loadstring(game:HttpGet("%s"))()'):format(SCRIPT_URL))
 	return true
 end
