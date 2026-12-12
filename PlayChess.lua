@@ -4,13 +4,17 @@ local YT_LINK  = "https://www.youtube.com/@RansbloxScript"
 local WEB_LINK = "https://ransblox.net"
 local SCRIPT_URL = "https://raw.githubusercontent.com/YTRANSBLOX/RANSBLOX-SCRIPT/refs/heads/main/PlayChess.lua"
 
--- Re-execute safety: unload the previous instance first
+-- Re-execute safety: unload the previous instance first, then immediately
+-- claim the unload slot so a second/third fast re-run can't slip in before
+-- this instance finishes building and registers its own real unload below.
 if _G.PLAYCHESS_Unload then pcall(_G.PLAYCHESS_Unload) end
+_G.PLAYCHESS_Unload = function() end
 
 local ok, WindUI = pcall(function()
 	return loadstring(game:HttpGet("https://raw.githubusercontent.com/YTRANSBLOX/RANSBLOX-SCRIPT/refs/heads/main/maingui.lua"))()
 end)
 if not ok or type(WindUI) ~= "table" or type(WindUI.CreateWindow) ~= "function" then
+	_G.PLAYCHESS_Unload = nil
 	return
 end
 
