@@ -7,23 +7,6 @@ local SCRIPT_URL = "https://raw.githubusercontent.com/YTRANSBLOX/RANSBLOX-SCRIPT
 -- Re-execute safety: unload the previous instance first
 if _G.PLAYCHESS_Unload then pcall(_G.PLAYCHESS_Unload) end
 
--- AUTO EXECUTE: tulis loadstring ke folder Autoexecute Delta biar
--- otomatis jalan lagi tiap kali Roblox dibuka, tanpa perlu run manual.
--- Always armed, no toggle (sama kayak keputusan di RoChess).
-pcall(function()
-	if isfolder and makefolder and writefile and isfile then
-		local folder = "Autoexecute"
-		if not isfolder(folder) then
-			makefolder(folder)
-		end
-		local path = folder .. "/PlayChess_autoexec.lua"
-		local content = 'loadstring(game:HttpGet("' .. SCRIPT_URL .. '"))()'
-		if not isfile(path) or readfile(path) ~= content then
-			writefile(path, content)
-		end
-	end
-end)
-
 local ok, WindUI = pcall(function()
 	return loadstring(game:HttpGet("https://raw.githubusercontent.com/YTRANSBLOX/RANSBLOX-SCRIPT/refs/heads/main/maingui.lua"))()
 end)
@@ -40,11 +23,28 @@ local function bind(signal, fn)
 end
 
 -- =====================================================================
+-- AUTO EXECUTE (built in: relaunches the script after every teleport)
+-- =====================================================================
+local Players = game:GetService("Players")
+local queueFn = queue_on_teleport or (syn and syn.queue_on_teleport) or (fluxus and fluxus.queue_on_teleport)
+
+local function queueSelf()
+	if not queueFn then return false, "Executor has no queue_on_teleport" end
+	if SCRIPT_URL == "" then return false, "SCRIPT_URL is empty" end
+	queueFn(('loadstring(game:HttpGet("%s"))()'):format(SCRIPT_URL))
+	return true
+end
+
+bind(Players.LocalPlayer.OnTeleport, function()
+	pcall(queueSelf)
+end)
+pcall(queueSelf) -- arm it right away
+
+-- =====================================================================
 -- GAME (PLAY CHESS!)
 -- =====================================================================
 local alive = true
 
-local Players = game:GetService("Players")
 local RS = game:GetService("ReplicatedStorage")
 local LocalPlayer = Players.LocalPlayer
 local PlayerScripts = LocalPlayer:WaitForChild("PlayerScripts")
@@ -543,7 +543,7 @@ local FeatureBox = section(Tabs.Auto, "Auto Play", "paw-print")
 
 FeatureBox:Toggle({
 	Title = "Highlight Best Move",
-	Desc = "Draws an orange arrow to the best move on your turn.",
+	Desc = "Shows the best move as an arrow.",
 	Value = true,
 	Callback = function(v)
 		HighlightEnabled = v
@@ -556,7 +556,7 @@ FeatureBox:Toggle({
 
 FeatureBox:Toggle({
 	Title = "Auto Play",
-	Desc = "Automatically plays the best move on your turn.",
+	Desc = "Plays moves for you.",
 	Value = true,
 	Callback = function(v)
 		AutoPlayEnabled = v
@@ -575,7 +575,7 @@ local QueueBox = section(Tabs.Queue, "Matchmaking", "search")
 
 QueueBox:Toggle({
 	Title = "Auto Play Again",
-	Desc = "After a match ends, automatically searches for a new match.",
+	Desc = "Queues a new match after each game.",
 	Value = true,
 	Callback = function(v)
 		AutoPlayAgainEnabled = v
@@ -584,7 +584,7 @@ QueueBox:Toggle({
 
 QueueBox:Toggle({
 	Title = "Auto Queue (Lobby)",
-	Desc = "While sitting in the lobby with no match active, automatically starts searching for one.",
+	Desc = "Auto-queues while idle in the lobby.",
 	Value = true,
 	Callback = function(v)
 		AutoQueueLobbyEnabled = v
