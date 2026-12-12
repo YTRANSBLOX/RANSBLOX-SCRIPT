@@ -3,8 +3,6 @@ local VERSION  = "v1.0"
 local YT_LINK  = "https://www.youtube.com/@RansbloxScript"
 local WEB_LINK = "https://ransblox.net"
 
--- thread identity executor di awal script; dipulihin sebelum bikin elemen GUI yang
--- datanya dari game (error "lacking capability Plugin" = identity thread turun)
 local getId = getthreadidentity or getidentity
 local setId = setthreadidentity or setidentity
 local function currentId()
@@ -17,7 +15,6 @@ local function restoreIdentity()
     if setId and BASE_ID then pcall(setId, BASE_ID) end
 end
 
--- Re-execute safety: unload the previous instance first
 if _G.MYGUNSTORE_Unload then pcall(_G.MYGUNSTORE_Unload) end
 
 pcall(function() setclipboard(YT_LINK) end)
@@ -25,74 +22,32 @@ pcall(function() setclipboard(YT_LINK) end)
 local ok, WindUI = pcall(function()
     return loadstring(game:HttpGet("https://raw.githubusercontent.com/YTRANSBLOX/RANSBLOX-SCRIPT/refs/heads/main/maingui.lua"))()
 end)
-if not ok or not WindUI then
-    warn("[MyGunStore] Gagal load WindUI (maingui.lua): " .. tostring(WindUI) .. " -- cek koneksi/VPN/firewall")
-    return
-end
+if not ok or not WindUI then return end
 
--- =====================================================================
--- GAME (My Gun Store)
--- =====================================================================
 local alive = true
 
 local Players = game:GetService("Players")
 local ReplicatedStorage = game:GetService("ReplicatedStorage")
 local HttpService = game:GetService("HttpService")
 local LocalPlayer = Players.LocalPlayer
+local Prices = require(ReplicatedStorage.GunAssembly.Prices)
 
--- FIX: sebelumnya "require(ReplicatedStorage.GunAssembly.Prices)" diakses via
--- dot notation LANGSUNG, SEBELUM GunAssembly:WaitForChild di bawah -- kalau
--- replikasi instance GunAssembly belum nyampe pas baris ini jalan, throw
--- error "GunAssembly is not a valid member of ReplicatedStorage" di baris
--- paling atas, sebelum warn/print apa pun kepanggil -- makanya kerasa "mati
--- diem-diem". GunAssembly di-resolve SEKALI di sini pakai WaitForChild +
--- timeout 10s + warn kalau gagal, semua turunannya pakai variabel ini.
-local GunAssembly = ReplicatedStorage:WaitForChild("GunAssembly", 10)
-if not GunAssembly then
-    warn("[MyGunStore] GunAssembly tidak ketemu dalam 10 detik -- game mungkin belum sempat replicate / path berubah. Script dihentikan.")
-    return
-end
-local Prices = require(GunAssembly:WaitForChild("Prices", 10))
+local GunAssembly = ReplicatedStorage:WaitForChild("GunAssembly")
+local Skins = require(GunAssembly:WaitForChild("Skins"))
+local PaintSkin = GunAssembly:WaitForChild("PaintSkin")
 
--- dependencies buat Auto Paint
-local Skins = require(GunAssembly:WaitForChild("Skins", 10))
-local PaintSkin = GunAssembly:WaitForChild("PaintSkin", 10)
+local Attachments = require(GunAssembly:WaitForChild("Attachments"))
+local ApplyAttachment = GunAssembly:WaitForChild("ApplyAttachment")
+local RemoveAttachment = GunAssembly:WaitForChild("RemoveAttachment")
 
--- dependencies buat Auto Attachment
-local Attachments = require(GunAssembly:WaitForChild("Attachments", 10))
-local ApplyAttachment = GunAssembly:WaitForChild("ApplyAttachment", 10)
-local RemoveAttachment = GunAssembly:WaitForChild("RemoveAttachment", 10)
+local RollAttachment = GunAssembly:WaitForChild("RollAttachment")
 
--- dependencies buat Auto Roll Attachment
-local RollAttachment = GunAssembly:WaitForChild("RollAttachment", 10)
+local DisplayGun = GunAssembly:WaitForChild("DisplayGun")
 
--- dependencies buat Auto Display
-local DisplayGun = GunAssembly:WaitForChild("DisplayGun", 10)
+local DartsAction = ReplicatedStorage:WaitForChild("FoamDarts"):WaitForChild("DartsAction")
 
--- dependencies buat Auto Collect Cash (confirmed via Tier 3 decomp
--- SettingsClient: DartsAction:InvokeServer("setting", key, value) adalah
--- remote umum buat semua setting, bukan cuma darts)
-local FoamDarts = ReplicatedStorage:WaitForChild("FoamDarts", 10)
-local DartsAction = FoamDarts and FoamDarts:WaitForChild("DartsAction", 10)
-if not DartsAction then
-    warn("[MyGunStore] FoamDarts/DartsAction tidak ketemu dalam 10 detik. Script dihentikan.")
-    return
-end
-
--- dependencies buat Auto Order crate flow (sealing/delivery/paid). Di-require
--- SEKALI di sini, dipake bareng getToyCrate/getCrateLoadPrompt -- sebelumnya
--- di-require ulang tiap attempt, boros
-local PlotsModule = ReplicatedStorage:WaitForChild("Plots", 10)
-if not PlotsModule then
-    warn("[MyGunStore] Plots module tidak ketemu dalam 10 detik. Script dihentikan.")
-    return
-end
-local Plots = require(PlotsModule)
-local CrateAction = ReplicatedStorage:WaitForChild("CrateAction", 10)
-if not CrateAction then
-    warn("[MyGunStore] CrateAction tidak ketemu dalam 10 detik. Script dihentikan.")
-    return
-end
+local Plots = require(ReplicatedStorage:WaitForChild("Plots"))
+local CrateAction = ReplicatedStorage:WaitForChild("CrateAction")
 
 local function money(n)
     n = math.floor(tonumber(n) or 0)
@@ -103,30 +58,61 @@ local function money(n)
     return (neg and "-$" or "$") .. s
 end
 
-----------------------------------------------------------------
--- AUTO BUILD (gun_workshop_bot logic)
-----------------------------------------------------------------
-local autoBuildEnabled = false
-local patchedStages = {}
-local autoBuildStatus = "Stopped"
-local setAutoBuildStatus = function() end
+local Shared = {
+    benchBusy = false,
+}
 
-local function updateStatus(text)
-    autoBuildStatus = text
-    setAutoBuildStatus(text)
-    if text:find("stopped", 1, true) then -- cuma alasan auto-stop, bukan manual OFF ("Stopped")
+function Shared.clickButton(button)
+    return pcall(firesignal, button.Activated)
+end
+
+function Shared.findButtonByNameAndText(root, name, textContains)
+    for _, inst in ipairs(root:GetDescendants()) do
+        if inst:IsA("TextButton") and inst.Name == name then
+            if not textContains or inst.Text:upper():find(textContains:upper(), 1, true) then
+                return inst
+            end
+        end
+    end
+    return nil
+end
+
+function Shared.findButtonByText(root, textContains)
+    for _, inst in ipairs(root:GetDescendants()) do
+        if inst:IsA("TextButton") and inst.Text:upper():find(textContains:upper(), 1, true) then
+            return inst
+        end
+    end
+    return nil
+end
+
+local AutoBuild = {
+    enabled = false,
+    status = "Stopped",
+    setStatus = function() end,
+    patchedStages = {},
+    skippedGuns = {},
+    RECOMMEND_SUFFIX = " (recommend)",
+    EXCLUDED_GUN_IDS = { RifleFlame = true },
+    selectedGunId = nil,
+}
+
+function AutoBuild.updateStatus(text)
+    AutoBuild.status = text
+    AutoBuild.setStatus(text)
+    if text:find("stopped", 1, true) then
         pcall(function() WindUI:Notify({ Title = "Auto Build", Content = text, Icon = "info", Duration = 3 }) end)
     end
 end
 
-local function patchAllStages()
+function AutoBuild.patchAllStages()
     local bench = LocalPlayer:WaitForChild("PlayerScripts"):WaitForChild("AssemblyBenchClient")
     local stagesFolder = bench:WaitForChild("Stages")
     for _, stageModule in ipairs(stagesFolder:GetChildren()) do
-        if stageModule:IsA("ModuleScript") and not patchedStages[stageModule] then
+        if stageModule:IsA("ModuleScript") and not AutoBuild.patchedStages[stageModule] then
             local okS, stageTable = pcall(require, stageModule)
             if okS and type(stageTable) == "table" and type(stageTable.new) == "function" then
-                patchedStages[stageModule] = true
+                AutoBuild.patchedStages[stageModule] = true
                 local originalNew = stageTable.new
                 stageTable.new = function(ctx, ...)
                     local instance = originalNew(ctx, ...)
@@ -141,7 +127,7 @@ local function patchAllStages()
     end
 end
 
-local function getBenchAndPrompt()
+function AutoBuild.getBenchAndPrompt()
     local plotId = LocalPlayer:GetAttribute("PlotId")
     local plot = workspace.Plots:FindFirstChild("Plot" .. tostring(plotId))
     if not plot then return nil, nil end
@@ -150,40 +136,12 @@ local function getBenchAndPrompt()
     return bench, bench:FindFirstChildWhichIsA("ProximityPrompt", true)
 end
 
-local function clickButton(button)
-    return pcall(firesignal, button.Activated)
-end
-
-local function findButtonByNameAndText(root, name, textContains)
-    for _, inst in ipairs(root:GetDescendants()) do
-        if inst:IsA("TextButton") and inst.Name == name then
-            if not textContains or inst.Text:upper():find(textContains:upper(), 1, true) then
-                return inst
-            end
-        end
-    end
-    return nil
-end
-
--- popup "GUN COMPLETE!" (bintang + tombol FINISH) muncul abis BuildResult
--- fire -- belum collect kalau FINISH belum diklik. Cari by TEXT doang (bukan
--- Name), soalnya kita gak tau nama instance-nya pasti apa; retry beberapa
--- kali karena popup kadang kerender sepersekian detik setelah event fire.
-local function findButtonByText(root, textContains)
-    for _, inst in ipairs(root:GetDescendants()) do
-        if inst:IsA("TextButton") and inst.Text:upper():find(textContains:upper(), 1, true) then
-            return inst
-        end
-    end
-    return nil
-end
-
-local function clickFinishButton()
+function AutoBuild.clickFinishButton()
     for _ = 1, 10 do
         local assemblyUI = LocalPlayer.PlayerGui:FindFirstChild("AssemblyUI")
-        local finishBtn = assemblyUI and findButtonByText(assemblyUI, "FINISH")
+        local finishBtn = assemblyUI and Shared.findButtonByText(assemblyUI, "FINISH")
         if finishBtn then
-            clickButton(finishBtn)
+            Shared.clickButton(finishBtn)
             task.wait(0.4)
             return true
         end
@@ -192,28 +150,28 @@ local function clickFinishButton()
     return false
 end
 
-local function closeStaleSession(assemblyUI)
-    local collectBtn = findButtonByNameAndText(assemblyUI, "TextButton", "COLLECT")
+function AutoBuild.closeStaleSession(assemblyUI)
+    local collectBtn = Shared.findButtonByNameAndText(assemblyUI, "TextButton", "COLLECT")
     if collectBtn then
-        clickButton(collectBtn)
+        Shared.clickButton(collectBtn)
         task.wait(0.4)
     end
     local leaveBtn = assemblyUI:FindFirstChild("LEAVE", true)
-        or findButtonByNameAndText(assemblyUI, "TextButton", "LEAVE")
+        or Shared.findButtonByNameAndText(assemblyUI, "TextButton", "LEAVE")
     if leaveBtn then
-        clickButton(leaveBtn)
+        Shared.clickButton(leaveBtn)
         task.wait(0.4)
     end
 end
 
-local function hasDoneTitle(assemblyUI)
+function AutoBuild.hasDoneTitle(assemblyUI)
     return assemblyUI:FindFirstChild("DoneTitle", true) ~= nil
 end
 
-local function openBench()
-    local bench, prompt = getBenchAndPrompt()
+function AutoBuild.openBench()
+    local bench, prompt = AutoBuild.getBenchAndPrompt()
     if not (bench and prompt) then
-        updateStatus("Bench/prompt not found")
+        AutoBuild.updateStatus("Bench/prompt not found")
         return false
     end
 
@@ -221,26 +179,26 @@ local function openBench()
     local hrp = character and character:FindFirstChild("HumanoidRootPart")
     local anchorPart = bench:IsA("BasePart") and bench or bench:FindFirstChildWhichIsA("BasePart", true)
     if not (hrp and anchorPart) then
-        updateStatus("HRP/anchor not found")
+        AutoBuild.updateStatus("HRP/anchor not found")
         return false
     end
     hrp.CFrame = anchorPart.CFrame * CFrame.new(0, 0, 3)
     task.wait(0.3)
 
     if not pcall(fireproximityprompt, prompt) then
-        updateStatus("fireproximityprompt failed")
+        AutoBuild.updateStatus("fireproximityprompt failed")
         return false
     end
     task.wait(0.6)
 
     local assemblyUI = LocalPlayer.PlayerGui:FindFirstChild("AssemblyUI")
     if not (assemblyUI and assemblyUI.Enabled) then
-        updateStatus("AssemblyUI didn't open")
+        AutoBuild.updateStatus("AssemblyUI didn't open")
         return false
     end
 
-    if hasDoneTitle(assemblyUI) then
-        closeStaleSession(assemblyUI)
+    if AutoBuild.hasDoneTitle(assemblyUI) then
+        AutoBuild.closeStaleSession(assemblyUI)
         task.wait(0.4)
         pcall(fireproximityprompt, prompt)
         task.wait(0.6)
@@ -249,28 +207,15 @@ local function openBench()
     return true
 end
 
-----------------------------------------------------------------
-local skippedGuns = {} -- gunId -> true, for guns whose card couldn't be found this session
-local RECOMMEND_SUFFIX = " (recommend)"
-
--- gun ids yang sengaja di-exclude dari seluruh sistem (dropdown, recommend,
--- auto build) -- contoh: harga di Prices.Base/Book_Best_ nggak akurat
-local EXCLUDED_GUN_IDS = {
-    RifleFlame = true,
-}
-
-local function ownedGunValue(gunId)
-    -- prefer the catalog base price; Book_Best_<id> is only a fallback for guns
-    -- missing from Prices.Base (e.g. event guns) -- using it first was wrong because
-    -- Book_Best_ is 0 (truthy in Lua) for guns never built yet, hiding their real price
+function AutoBuild.ownedGunValue(gunId)
     return Prices.Base[gunId] or LocalPlayer:GetAttribute("Book_Best_" .. gunId) or 0
 end
 
-local function listOwnedGunIds()
+function AutoBuild.listOwnedGunIds()
     local ids = {}
     for attrName, owned in pairs(LocalPlayer:GetAttributes()) do
         local gunId = attrName:match("^GunOwned_(.+)$")
-        if gunId and owned == true and not EXCLUDED_GUN_IDS[gunId] then
+        if gunId and owned == true and not AutoBuild.EXCLUDED_GUN_IDS[gunId] then
             table.insert(ids, gunId)
         end
     end
@@ -278,12 +223,10 @@ local function listOwnedGunIds()
     return ids
 end
 
--- the gun with the highest ownedGunValue right now (used to tag "(recommend)"
--- on the dropdown and as the default selection)
-local function mostExpensiveOwnedGunId()
+function AutoBuild.mostExpensiveOwnedGunId()
     local bestId, bestValue = nil, -1
-    for _, gunId in ipairs(listOwnedGunIds()) do
-        local value = ownedGunValue(gunId)
+    for _, gunId in ipairs(AutoBuild.listOwnedGunIds()) do
+        local value = AutoBuild.ownedGunValue(gunId)
         if value > bestValue then
             bestValue, bestId = value, gunId
         end
@@ -291,25 +234,19 @@ local function mostExpensiveOwnedGunId()
     return bestId
 end
 
--- which gun Auto Build should target; read by the dropdown below, and exposed
--- globally so a future "Auto Order" feature can know which gun the user wants
--- without re-asking (see _G.MyGunStore_GetTargetGun at the bottom)
-local selectedGunId = mostExpensiveOwnedGunId()
+AutoBuild.selectedGunId = AutoBuild.mostExpensiveOwnedGunId()
 
-local function getTargetGunId()
-    if selectedGunId
-        and LocalPlayer:GetAttribute("GunOwned_" .. selectedGunId) == true
-        and not skippedGuns[selectedGunId]
+function AutoBuild.getTargetGunId()
+    if AutoBuild.selectedGunId
+        and LocalPlayer:GetAttribute("GunOwned_" .. AutoBuild.selectedGunId) == true
+        and not AutoBuild.skippedGuns[AutoBuild.selectedGunId]
     then
-        return selectedGunId, ownedGunValue(selectedGunId)
+        return AutoBuild.selectedGunId, AutoBuild.ownedGunValue(AutoBuild.selectedGunId)
     end
     return nil
 end
 
--- gun list is split into tabs (e.g. "guns" / "events"); only the active tab's
--- cards actually exist in PlayerGui, so switching tabs is needed for gun ids
--- that live in a tab other than the currently active one (e.g. event-exclusive guns)
-local function switchGunTab(tabName)
+function AutoBuild.switchGunTab(tabName)
     local assemblyUI = LocalPlayer.PlayerGui:FindFirstChild("AssemblyUI")
     if not assemblyUI then return false end
     local tabsFrame = assemblyUI:FindFirstChild("Tabs", true)
@@ -318,10 +255,10 @@ local function switchGunTab(tabName)
     if not tabFrame then return false end
     local btn = tabFrame:FindFirstChild("Button")
     if not btn then return false end
-    return clickButton(btn)
+    return Shared.clickButton(btn)
 end
 
-local function findGunCard(gunId)
+function AutoBuild.findGunCard(gunId)
     local function search()
         local gunFolder = LocalPlayer.PlayerGui:FindFirstChild(gunId, true)
         if gunFolder then
@@ -333,9 +270,8 @@ local function findGunCard(gunId)
     local card = search()
     if card then return card end
 
-    -- not in the current tab: try the other known tabs
     for _, tabName in ipairs({ "events", "guns" }) do
-        if switchGunTab(tabName) then
+        if AutoBuild.switchGunTab(tabName) then
             task.wait(0.3)
             card = search()
             if card then return card end
@@ -344,36 +280,32 @@ local function findGunCard(gunId)
     return nil
 end
 
-local function findActionButton()
-    return findButtonByNameAndText(LocalPlayer.PlayerGui, "TextButton", "START BUILDING")
+function AutoBuild.findActionButton()
+    return Shared.findButtonByNameAndText(LocalPlayer.PlayerGui, "TextButton", "START BUILDING")
         or LocalPlayer.PlayerGui:FindFirstChild("Action", true)
 end
 
-local function startBuildForGun(gunId)
-    local card = findGunCard(gunId)
+function AutoBuild.startBuildForGun(gunId)
+    local card = AutoBuild.findGunCard(gunId)
     if not card then
-        updateStatus("Card not found: " .. tostring(gunId))
+        AutoBuild.updateStatus("Card not found: " .. tostring(gunId))
         return false
     end
-    clickButton(card)
+    Shared.clickButton(card)
     task.wait(0.4)
 
-    local actionBtn = findActionButton()
+    local actionBtn = AutoBuild.findActionButton()
     if not actionBtn then
-        updateStatus("START BUILDING button not found")
+        AutoBuild.updateStatus("START BUILDING button not found")
         return false
     end
-    return clickButton(actionBtn)
+    return Shared.clickButton(actionBtn)
 end
 
-----------------------------------------------------------------
--- Nunggu BuildResult.OnClientEvent, max timeoutSec -- dipanggil fresh tiap
--- attempt (connect lalu langsung disconnect), jadi gak numpuk koneksi kayak
--- versi sebelumnya yang bind sekali terus hidup selamanya.
-local function waitForBuildResult(timeoutSec)
+function AutoBuild.waitForBuildResult(timeoutSec)
     local done = false
     local conn
-    conn = GunAssembly.BuildResult.OnClientEvent:Connect(function()
+    conn = ReplicatedStorage.GunAssembly.BuildResult.OnClientEvent:Connect(function()
         done = true
     end)
 
@@ -387,66 +319,53 @@ local function waitForBuildResult(timeoutSec)
     return done
 end
 
--- SATU kali build attempt doang (gak loop sendiri). Dipanggil oleh master
--- cycle tiap putaran selama autoBuildEnabled true.
-local function doOneBuildAttempt()
+function AutoBuild.doOneAttempt()
     local invFullGui = LocalPlayer.PlayerGui:FindFirstChild("InventoryFull")
     if invFullGui and invFullGui.Enabled then
-        updateStatus("Inventory full")
+        AutoBuild.updateStatus("Inventory full")
         return
     end
 
-    local gunId, value = getTargetGunId()
+    local gunId, value = AutoBuild.getTargetGunId()
     if not gunId then
-        updateStatus("Selected gun unavailable")
+        AutoBuild.updateStatus("Selected gun unavailable")
         return
     end
 
-    patchAllStages()
-    updateStatus("Building: " .. gunId .. " (" .. money(value) .. ")")
+    AutoBuild.patchAllStages()
+    AutoBuild.updateStatus("Building: " .. gunId .. " (" .. money(value) .. ")")
 
-    if not openBench() then return end
-    local built = startBuildForGun(gunId)
+    if not AutoBuild.openBench() then return end
+    local built = AutoBuild.startBuildForGun(gunId)
     if not built then
-        -- card/button not found for the selected gun: skip gun ini ke depannya,
-        -- bukan matiin toggle Auto Build
-        skippedGuns[gunId] = true
-        updateStatus("Card not found for " .. gunId)
+        AutoBuild.skippedGuns[gunId] = true
+        AutoBuild.updateStatus("Card not found for " .. gunId)
         return
     end
 
-    waitForBuildResult(8) -- tunggu hasil build selesai sebelum cycle lanjut ke Paint
-    clickFinishButton() -- collect gun-nya -- tanpa ini gun gak masuk inventory, nyangkut di popup GUN COMPLETE
+    AutoBuild.waitForBuildResult(8)
+    AutoBuild.clickFinishButton()
 end
 
-----------------------------------------------------------------
--- AUTO PAINT
--- Cuma 1 dropdown (skin). doOnePaintAttempt dipanggil master cycle
--- (lihat MASTER CYCLE di bawah Auto Attachment) tiap putaran selama
--- autoPaintEnabled true -- bukan loop sendiri.
-----------------------------------------------------------------
-local PAINT_BOOTH_PATH = {
-    "Shop",
-    "ToyPaintStation_Parts",
-    "ToyPaintStation_Turntable",
-    "PaintPoint",
-    "PaintPrompt",
+local AutoPaint = {
+    PAINT_BOOTH_PATH = { "Shop", "ToyPaintStation_Parts", "ToyPaintStation_Turntable", "PaintPoint", "PaintPrompt" },
+    enabled = false,
+    status = "Stopped",
+    setStatus = function() end,
+    selectedSkinId = nil,
+    ownedSkinById = {},
+    skinByName = {},
 }
 
-local autoPaintEnabled = false
-local autoPaintStatus = "Stopped"
-local setAutoPaintStatus = function() end
-local selectedSkinId = nil
-
-local function updatePaintStatus(text)
-    autoPaintStatus = text
-    setAutoPaintStatus(text)
+function AutoPaint.updateStatus(text)
+    AutoPaint.status = text
+    AutoPaint.setStatus(text)
     if text:find("stopped", 1, true) then
         pcall(function() WindUI:Notify({ Title = "Auto Paint", Content = text, Icon = "info", Duration = 3 }) end)
     end
 end
 
-local function isPaintableTool(tool)
+function AutoPaint.isPaintableTool(tool)
     if not tool:IsA("Tool") then return false end
     local recipeId = tool:GetAttribute("RecipeId")
     if not recipeId then return false end
@@ -454,21 +373,21 @@ local function isPaintableTool(tool)
     return Skins.allowed(recipeId)
 end
 
-local function collectPaintableTools()
+function AutoPaint.collectPaintableTools()
     local backpack = LocalPlayer:FindFirstChildOfClass("Backpack")
     local character = LocalPlayer.Character
 
     local tools = {}
     if backpack then
         for _, inst in ipairs(backpack:GetChildren()) do
-            if isPaintableTool(inst) then
+            if AutoPaint.isPaintableTool(inst) then
                 table.insert(tools, inst)
             end
         end
     end
     if character then
         for _, inst in ipairs(character:GetChildren()) do
-            if isPaintableTool(inst) then
+            if AutoPaint.isPaintableTool(inst) then
                 table.insert(tools, inst)
             end
         end
@@ -476,10 +395,7 @@ local function collectPaintableTools()
     return tools
 end
 
--- Salinan PERSIS FoamDarts.skinOwned (hasil decompile). Dipanggil lokal supaya thread
--- GUI nggak manggil closure milik game (dropdown skin sebelumnya gagal tepat setelah
--- pemanggilan ini, dgn error capability).
-local function skinOwned(player, skin)
+function AutoPaint.skinOwned(player, skin)
     if skin and (skin.Group or (skin.Premium or skin.Streak)) then
         return player:GetAttribute("SkinOwned_" .. skin.Id) == true
     end
@@ -488,14 +404,11 @@ local function skinOwned(player, skin)
         or player:GetAttribute("SkinOwned_" .. skin.Id) == true
 end
 
--- semua skin di game + status owned-nya. Urutan: owned dulu, lalu locked, masing2 A-Z.
--- pairs, bukan ipairs: game sendiri iterasi `for _, v in Skins.List do`
--- (lihat WorkerOrders.ownedSkins), jadi aman buat array maupun dictionary
-local function collectAllSkins()
+function AutoPaint.collectAllSkins()
     local all = {}
     for _, skin in pairs(Skins.List) do
         if type(skin) == "table" then
-            local okO, isOwned = pcall(skinOwned, LocalPlayer, skin)
+            local okO, isOwned = pcall(AutoPaint.skinOwned, LocalPlayer, skin)
             table.insert(all, { skin = skin, owned = okO and isOwned == true })
         end
     end
@@ -506,40 +419,29 @@ local function collectAllSkins()
     return all
 end
 
-local function collectOwnedSkins()
+function AutoPaint.collectOwnedSkins()
     local owned = {}
-    for _, e in ipairs(collectAllSkins()) do
+    for _, e in ipairs(AutoPaint.collectAllSkins()) do
         if e.owned then table.insert(owned, e.skin) end
     end
     return owned
 end
 
--- cache: id -> skin table. Dibangun sekali pas buildSkinOptions jalan, jadi
--- doOnePaintAttempt tinggal lookup O(1), bukan rescan+sort seluruh Skins.List
--- tiap putaran master cycle (dulu dipanggil ulang tiap 0.3 detik, berat)
-local ownedSkinById = {}
-
-local function rebuildOwnedSkinCache()
-    ownedSkinById = {}
-    for _, skin in ipairs(collectOwnedSkins()) do
-        ownedSkinById[skin.Id] = skin
+function AutoPaint.rebuildOwnedSkinCache()
+    AutoPaint.ownedSkinById = {}
+    for _, skin in ipairs(AutoPaint.collectOwnedSkins()) do
+        AutoPaint.ownedSkinById[skin.Id] = skin
     end
 end
 
-local function findOwnedSkinById(id)
-    return id and ownedSkinById[id] or nil
+function AutoPaint.findOwnedSkinById(id)
+    return id and AutoPaint.ownedSkinById[id] or nil
 end
 
--- nama skin -> skin table. Dibangun SEKALI per scan dari data yang sama, jadi nama
--- kembar nggak bikin dropdown error / salah pilih skin.
-local skinByName = {}
-
--- values dropdown = SEMUA skin; yang belum kebuka dikasih icon gembok (lockIcon).
--- return: daftar values + nama skin owned pertama (buat default)
-local function buildSkinOptions(lockIcon)
+function AutoPaint.buildSkinOptions(lockIcon)
     local values, map, used = {}, {}, {}
     local firstOwned
-    for _, e in ipairs(collectAllSkins()) do
+    for _, e in ipairs(AutoPaint.collectAllSkins()) do
         local skin = e.skin
         local name = tostring(skin.Name or skin.Id)
         if used[name] then name = name .. " [" .. tostring(skin.Id) .. "]" end
@@ -548,17 +450,17 @@ local function buildSkinOptions(lockIcon)
         table.insert(values, e.owned and { Title = name } or { Title = name, Icon = lockIcon })
         if e.owned and not firstOwned then firstOwned = name end
     end
-    skinByName = map
-    rebuildOwnedSkinCache()
+    AutoPaint.skinByName = map
+    AutoPaint.rebuildOwnedSkinCache()
     return values, firstOwned
 end
 
-local function applySkinLabel(name)
-    local skin = name and skinByName[name]
-    selectedSkinId = skin and skin.Id or nil
+function AutoPaint.applySkinLabel(name)
+    local skin = name and AutoPaint.skinByName[name]
+    AutoPaint.selectedSkinId = skin and skin.Id or nil
 end
 
-local function equipPaintTool(tool)
+function AutoPaint.equipPaintTool(tool)
     local character = LocalPlayer.Character
     if not character then return false end
     local humanoid = character:FindFirstChildOfClass("Humanoid")
@@ -579,7 +481,7 @@ local function equipPaintTool(tool)
     return false
 end
 
-local function getOwnPlot()
+function AutoPaint.getOwnPlot()
     local plotsFolder = workspace:FindFirstChild("Plots")
     if not plotsFolder then return nil end
 
@@ -605,22 +507,22 @@ local function getOwnPlot()
     return nil
 end
 
-local function getPaintPrompt()
-    local plot = getOwnPlot()
+function AutoPaint.getPaintPrompt()
+    local plot = AutoPaint.getOwnPlot()
     if not plot then return nil end
 
     local current = plot
-    for _, childName in ipairs(PAINT_BOOTH_PATH) do
+    for _, childName in ipairs(AutoPaint.PAINT_BOOTH_PATH) do
         current = current:WaitForChild(childName, 5)
         if not current then return nil end
     end
     return current
 end
 
-local function openPaintBooth()
-    local prompt = getPaintPrompt()
+function AutoPaint.openPaintBooth()
+    local prompt = AutoPaint.getPaintPrompt()
     if not prompt then
-        updatePaintStatus("PaintPrompt not found")
+        AutoPaint.updateStatus("PaintPrompt not found")
         return false
     end
 
@@ -628,7 +530,7 @@ local function openPaintBooth()
     local hrp = character and character:FindFirstChild("HumanoidRootPart")
     local turntable = prompt.Parent.Parent
     if not (hrp and turntable and turntable:IsA("BasePart")) then
-        updatePaintStatus("HRP/turntable not found")
+        AutoPaint.updateStatus("HRP/turntable not found")
         return false
     end
 
@@ -636,35 +538,35 @@ local function openPaintBooth()
     task.wait(0.3)
 
     if not pcall(fireproximityprompt, prompt) then
-        updatePaintStatus("fireproximityprompt failed")
+        AutoPaint.updateStatus("fireproximityprompt failed")
         return false
     end
     task.wait(0.6)
 
     local boothUI = LocalPlayer.PlayerGui:FindFirstChild("PaintBoothUI")
     if not (boothUI and boothUI.Enabled) then
-        updatePaintStatus("PaintBoothUI didn't open")
+        AutoPaint.updateStatus("PaintBoothUI didn't open")
         return false
     end
     return true
 end
 
-local function leavePaintBooth()
+function AutoPaint.leavePaintBooth()
     local boothUI = LocalPlayer.PlayerGui:FindFirstChild("PaintBoothUI")
     if not boothUI then return end
-    local leaveBtn = findButtonByNameAndText(boothUI, "TextButton", "LEAVE")
+    local leaveBtn = Shared.findButtonByNameAndText(boothUI, "TextButton", "LEAVE")
     if leaveBtn then
-        clickButton(leaveBtn)
+        Shared.clickButton(leaveBtn)
         task.wait(0.4)
     end
 end
 
-local function paintTool(tool, skin)
-    if not equipPaintTool(tool) then
-        updatePaintStatus("Failed to equip " .. tool.Name)
+function AutoPaint.paintTool(tool, skin)
+    if not AutoPaint.equipPaintTool(tool) then
+        AutoPaint.updateStatus("Failed to equip " .. tool.Name)
         return false
     end
-    if not openPaintBooth() then
+    if not AutoPaint.openPaintBooth() then
         return false
     end
 
@@ -672,68 +574,55 @@ local function paintTool(tool, skin)
         return PaintSkin:InvokeServer(skin.Id)
     end)
 
-    task.wait(0.6) -- jeda biar hasil paint sempet keproses/ke-render sebelum leave
-    leavePaintBooth()
+    task.wait(0.6)
+    AutoPaint.leavePaintBooth()
     return okI and success
 end
 
--- SATU tool doang per attempt. Dipanggil master cycle tiap putaran selama
--- autoPaintEnabled true; scan ulang tiap kali dipanggil jadi gun baru otomatis kecover.
-local function doOnePaintAttempt()
-    local skin = findOwnedSkinById(selectedSkinId)
+function AutoPaint.doOneAttempt()
+    local skin = AutoPaint.findOwnedSkinById(AutoPaint.selectedSkinId)
     if not skin then
-        updatePaintStatus(selectedSkinId and "Selected skin is locked" or "No skin selected")
+        AutoPaint.updateStatus(AutoPaint.selectedSkinId and "Selected skin is locked" or "No skin selected")
         return
     end
 
-    local tools = collectPaintableTools()
+    local tools = AutoPaint.collectPaintableTools()
     if #tools == 0 then
-        updatePaintStatus("No paintable gun right now")
+        AutoPaint.updateStatus("No paintable gun right now")
         return
     end
 
     local tool = tools[1]
-    updatePaintStatus("Painting " .. tool.Name .. " with " .. skin.Name .. "...")
-    local success = paintTool(tool, skin)
-    updatePaintStatus((success and "Painted " or "Failed on ") .. tool.Name)
+    AutoPaint.updateStatus("Painting " .. tool.Name .. " with " .. skin.Name .. "...")
+    local success = AutoPaint.paintTool(tool, skin)
+    AutoPaint.updateStatus((success and "Painted " or "Failed on ") .. tool.Name)
 end
 
-----------------------------------------------------------------
--- AUTO ATTACHMENT
--- Standalone kayak Auto Paint: cukup equip Tool yang mau dikasih attachment,
--- server baca recipeId dari Tool yang lagi di-hold -- gak perlu jalan ke AttachRig.
--- Loop terus (auto-grinding), tapi cuma equip gun yang ADA kerjaan yang bisa
--- diselesaikan sekarang (ada stock yang cocok buat slot kosongnya). Gun yang
--- slot kosongnya gak ada stock yang match di-skip, gak di-equip percuma.
-----------------------------------------------------------------
-local autoAttachEnabled = false
-local autoAttachStatus = "Stopped"
-local setAutoAttachStatus = function() end
+local AutoAttach = {
+    RARITY_RANK = { Epic = 3, Rare = 2, Common = 1 },
+    RARITY_ORDER = { "Common", "Rare", "Epic" },
+    enabled = false,
+    status = "Stopped",
+    setStatus = function() end,
+    selectedMinRarity = "Common",
+}
 
-local RARITY_RANK = { Epic = 3, Rare = 2, Common = 1 }
-local RARITY_ORDER = { "Common", "Rare", "Epic" }
-
--- default "Common" = pasang apa aja yang match
-local selectedMinRarity = "Common"
-
-local function updateAttachStatus(text)
-    autoAttachStatus = text
-    setAutoAttachStatus(text)
+function AutoAttach.updateStatus(text)
+    AutoAttach.status = text
+    AutoAttach.setStatus(text)
     if text:find("stopped", 1, true) then
         pcall(function() WindUI:Notify({ Title = "Auto Attachment", Content = text, Icon = "info", Duration = 3 }) end)
     end
 end
 
--- attachment rarity tertinggi yang: cocok ke recipeId (fits), slot-nya bener,
--- rarity-nya >= selectedMinRarity, dan masih ada stock
-local function bestAttachmentForSlot(recipeId, slotName, stock)
-    local minRank = RARITY_RANK[selectedMinRarity] or 1
+function AutoAttach.bestAttachmentForSlot(recipeId, slotName, stock)
+    local minRank = AutoAttach.RARITY_RANK[AutoAttach.selectedMinRarity] or 1
     local bestId, bestRank = nil, -1
     for id, count in pairs(stock) do
         if count > 0 then
             local info = Attachments.List[id]
             if info and info.Slot == slotName and Attachments.fits(recipeId, id) then
-                local rank = RARITY_RANK[info.Rarity] or 0
+                local rank = AutoAttach.RARITY_RANK[info.Rarity] or 0
                 if rank >= minRank and rank > bestRank then
                     bestRank, bestId = rank, id
                 end
@@ -743,15 +632,13 @@ local function bestAttachmentForSlot(recipeId, slotName, stock)
     return bestId
 end
 
--- gun ini punya slot kosong yang BISA diisi SEKARANG dengan stock yang ada?
--- (bukan "udah full apa belum" -- itu yang bikin gun ber-stock abis equip terus)
-local function hasActionableSlot(tool, stock)
+function AutoAttach.hasActionableSlot(tool, stock)
     local recipeId = tool:GetAttribute("RecipeId")
     local mounts = recipeId and Attachments.Mounts[recipeId]
     if not mounts then return false end
     for _, slotName in ipairs(Attachments.Slots) do
         if mounts[slotName] ~= nil and tool:GetAttribute(slotName) == nil then
-            if bestAttachmentForSlot(recipeId, slotName, stock) then
+            if AutoAttach.bestAttachmentForSlot(recipeId, slotName, stock) then
                 return true
             end
         end
@@ -759,27 +646,27 @@ local function hasActionableSlot(tool, stock)
     return false
 end
 
-local function isAttachableTool(tool, stock)
+function AutoAttach.isAttachableTool(tool, stock)
     return tool:IsA("Tool")
         and tool:GetAttribute("RecipeId") ~= nil
-        and hasActionableSlot(tool, stock)
+        and AutoAttach.hasActionableSlot(tool, stock)
 end
 
-local function collectAttachableTools(stock)
+function AutoAttach.collectAttachableTools(stock)
     local backpack = LocalPlayer:FindFirstChildOfClass("Backpack")
     local character = LocalPlayer.Character
 
     local tools = {}
     if backpack then
         for _, inst in ipairs(backpack:GetChildren()) do
-            if isAttachableTool(inst, stock) then
+            if AutoAttach.isAttachableTool(inst, stock) then
                 table.insert(tools, inst)
             end
         end
     end
     if character then
         for _, inst in ipairs(character:GetChildren()) do
-            if isAttachableTool(inst, stock) then
+            if AutoAttach.isAttachableTool(inst, stock) then
                 table.insert(tools, inst)
             end
         end
@@ -787,8 +674,7 @@ local function collectAttachableTools(stock)
     return tools
 end
 
--- id -> jumlah stock, dari LocalPlayer.Attachments (IntValue per id, Value > 0)
-local function ownedAttachmentStock()
+function AutoAttach.ownedAttachmentStock()
     local folder = LocalPlayer:FindFirstChild("Attachments")
     local stock = {}
     if folder then
@@ -801,24 +687,23 @@ local function ownedAttachmentStock()
     return stock
 end
 
--- pasangin attachment terbaik yang available ke semua slot kosong gun yang lagi di-hold
-local function attachAllSlots(tool, stock)
+function AutoAttach.attachAllSlots(tool, stock)
     local recipeId = tool:GetAttribute("RecipeId")
     local mounts = Attachments.Mounts[recipeId]
     if not (recipeId and mounts) then return end
 
     for _, slotName in ipairs(Attachments.Slots) do
         if mounts[slotName] ~= nil and tool:GetAttribute(slotName) == nil then
-            local bestId = bestAttachmentForSlot(recipeId, slotName, stock)
+            local bestId = AutoAttach.bestAttachmentForSlot(recipeId, slotName, stock)
             if bestId then
                 local ok, success = pcall(function()
                     return ApplyAttachment:InvokeServer(bestId)
                 end)
                 if ok and success then
                     stock[bestId] = (stock[bestId] or 1) - 1
-                    updateAttachStatus(("Fitted %s to %s"):format(bestId, slotName))
+                    AutoAttach.updateStatus(("Fitted %s to %s"):format(bestId, slotName))
                 else
-                    updateAttachStatus(("Failed to fit %s"):format(bestId))
+                    AutoAttach.updateStatus(("Failed to fit %s"):format(bestId))
                 end
                 task.wait(0.35)
             end
@@ -826,143 +711,106 @@ local function attachAllSlots(tool, stock)
     end
 end
 
--- SATU tool doang per attempt. Dipanggil master cycle tiap putaran selama
--- autoAttachEnabled true.
-local function doOneAttachAttempt()
-    local stock = ownedAttachmentStock()
-    local tools = collectAttachableTools(stock)
+function AutoAttach.doOneAttempt()
+    local stock = AutoAttach.ownedAttachmentStock()
+    local tools = AutoAttach.collectAttachableTools(stock)
 
     if #tools == 0 then
-        updateAttachStatus("Nothing to attach right now")
+        AutoAttach.updateStatus("Nothing to attach right now")
         return
     end
 
     local tool = tools[1]
-    if equipPaintTool(tool) then
-        attachAllSlots(tool, stock)
+    if AutoPaint.equipPaintTool(tool) then
+        AutoAttach.attachAllSlots(tool, stock)
     else
-        updateAttachStatus("Failed to equip " .. tool.Name)
+        AutoAttach.updateStatus("Failed to equip " .. tool.Name)
     end
 end
 
-----------------------------------------------------------------
--- AUTO ROLL ATTACHMENT
--- Invoke RollAttachment langsung (confirmed working, gak perlu teleport/UI).
--- Hasil roll langsung masuk inventory tiap sukses invoke. Pakai cooldown
--- dari Attachments.rollTime(RollSpeed) biar gak spam remote percuma pas
--- masih cooldown di server -- nge-invoke lebih cepat dari itu gak bikin
--- hasil lebih cepat juga, cuma buang-buang request.
-----------------------------------------------------------------
-local autoRollEnabled = false
-local autoRollStatus = "Stopped"
-local setAutoRollStatus = function() end
-local nextRollAt = 0
+local AutoRoll = {
+    enabled = false,
+    status = "Stopped",
+    setStatus = function() end,
+    nextRollAt = 0,
+    ROLL_BLOCKED_RETRY = 5,
+}
 
-local function updateRollStatus(text)
-    autoRollStatus = text
-    setAutoRollStatus(text)
+function AutoRoll.updateStatus(text)
+    AutoRoll.status = text
+    AutoRoll.setStatus(text)
     if text:find("stopped", 1, true) then
         pcall(function() WindUI:Notify({ Title = "Auto Roll", Content = text, Icon = "info", Duration = 3 }) end)
     end
 end
 
-local ROLL_BLOCKED_RETRY = 5 -- detik, jeda retry pas lagi "full"/"cash" -- lebih
--- jarang dari cooldown normal biar gak spam invoke sia-sia selagi masih
--- kejadian yang sama, tapi toggle TETEP nyala jadi otomatis lanjut sendiri
--- begitu kondisinya berubah (misal attachment-nya kepake, slot kebuka lagi)
-
-local function currentRollCooldown()
+function AutoRoll.currentCooldown()
     local speed = LocalPlayer:GetAttribute("RollSpeed") or 0
     local okT, t = pcall(Attachments.rollTime, speed, 1)
-    return (okT and t) or 4.5 -- fallback aman kalau rollTime gagal
+    return (okT and t) or 4.5
 end
 
--- return true kalau nextRollAt di-set sendiri di sini (kasus blocked),
--- false kalau caller yang harus nentuin jeda normal (sukses/invoke gagal)
-local function doOneRollAttempt()
+function AutoRoll.doOneAttempt()
     local okI, r1, r2 = pcall(function() return RollAttachment:InvokeServer() end)
     if not okI then
-        updateRollStatus("Invoke failed, retrying")
-        return false -- gagal invoke doang (network hiccup dll), tetep lanjut loop
+        AutoRoll.updateStatus("Invoke failed, retrying")
+        return false
     end
 
     if r2 == "cash" then
-        updateRollStatus("Not enough cash, waiting...")
-        nextRollAt = os.clock() + ROLL_BLOCKED_RETRY
+        AutoRoll.updateStatus("Not enough cash, waiting...")
+        AutoRoll.nextRollAt = os.clock() + AutoRoll.ROLL_BLOCKED_RETRY
         return true
     end
     if r2 == "full" then
-        updateRollStatus("Inventory full, waiting...")
-        nextRollAt = os.clock() + ROLL_BLOCKED_RETRY
+        AutoRoll.updateStatus("Inventory full, waiting...")
+        AutoRoll.nextRollAt = os.clock() + AutoRoll.ROLL_BLOCKED_RETRY
         return true
     end
 
     local items = type(r1) == "string" and { r1 } or r1
     if type(items) == "table" and #items > 0 then
-        updateRollStatus("Rolled: " .. table.concat(items, ", "))
+        AutoRoll.updateStatus("Rolled: " .. table.concat(items, ", "))
         return false
     end
 
-    -- response gak match pola yang kita duga tapi BUKAN cash/full -- tetep
-    -- anggep sukses & lanjut loop, cuma log diagnostik buat ditelusuri nanti
-    updateRollStatus("Rolled (unrecognized response)")
+    AutoRoll.updateStatus("Rolled (unrecognized response)")
     warn("[AutoRoll] Unrecognized response r1=" .. tostring(r1) .. " r2=" .. tostring(r2))
     return false
 end
 
-----------------------------------------------------------------
--- AUTO DISPLAY
--- DisplayGun:InvokeServer(slot, tool) -> bool. slot = ProximityPrompt
--- milik stand, child ObjectValue "Slot", .Value -- BUKAN stand instance-nya
--- langsung (confirmed dari decompile StandButtonsClient.onDisplay). Tool
--- CUKUP dari Backpack, gak perlu di-equip ke Character dulu (confirmed via
--- debug invoke langsung -- dugaan awal soal "server baca dari Character" salah).
--- Ownership stand: attribute "BoughtBy" (userId) di stand itu sendiri -- stand
--- hidup global di Workspace.ShopFixtures/StaffFixtures, BUKAN child plot, jadi
--- getOwnPlot() gak relevan di sini.
-----------------------------------------------------------------
-local autoDisplayEnabled = false
-local autoDisplayStatus = "Stopped"
-local setAutoDisplayStatus = function() end
-local DISPLAY_RETRY_INTERVAL = 2
-local nextDisplayAt = 0
+local AutoDisplay = {
+    enabled = false,
+    status = "Stopped",
+    setStatus = function() end,
+    DISPLAY_RETRY_INTERVAL = 2,
+    nextDisplayAt = 0,
+    FavoriteGun = GunAssembly:WaitForChild("FavoriteGun"),
+}
 
-local FavoriteGun = GunAssembly:WaitForChild("FavoriteGun")
-
-local function updateDisplayStatus(text)
-    autoDisplayStatus = text
-    setAutoDisplayStatus(text)
+function AutoDisplay.updateStatus(text)
+    AutoDisplay.status = text
+    AutoDisplay.setStatus(text)
     if text:find("stopped", 1, true) then
         pcall(function() WindUI:Notify({ Title = "Auto Display", Content = text, Icon = "info", Duration = 3 }) end)
     end
 end
 
--- gun ini masih belum dipaint, DAN Auto Paint lagi dinyalain user? kalau iya,
--- jangan display dulu. Kalau togglenya off (user belum unlock / emang gak
--- dipake), ini selalu return false -- gak nge-block apa-apa, auto display
--- langsung gas, no hardcode.
---
--- Attachment SENGAJA gak dijadiin syarat: attach bisa aja gak "memungkinkan"
--- sekarang (stock abis buat slot yang kosong), dan kalau itu dijadiin
--- blocker, gun bisa nyangkut gak pernah ke-display padahal paint-nya udah
--- kelar. Auto Attach tetep jalan sendiri di background tiap cycle (lihat
--- MASTER CYCLE) -- kalau pas kebetulan ke-attach duluan sebelum ke-display,
--- ya bagus; kalau enggak, gun tetep didisplay begitu paint-nya selesai.
-local function toolNeedsPaintFirst(tool)
-    return autoPaintEnabled and isPaintableTool(tool)
+function AutoDisplay.toolNeedsPaintFirst(tool)
+    return AutoPaint.enabled and AutoPaint.isPaintableTool(tool)
 end
 
-local function toolReadyToDisplay(tool)
-    return not toolNeedsPaintFirst(tool)
+function AutoDisplay.toolReadyToDisplay(tool)
+    return not AutoDisplay.toolNeedsPaintFirst(tool)
 end
 
-local function collectDisplayableTools()
+function AutoDisplay.collectDisplayableTools()
     local backpack = LocalPlayer:FindFirstChildOfClass("Backpack")
     local tools = {}
     if backpack then
         for _, inst in ipairs(backpack:GetChildren()) do
             if inst:IsA("Tool") and inst:GetAttribute("RecipeId") then
-                if not inst:GetAttribute("Favorite") and toolReadyToDisplay(inst) then
+                if not inst:GetAttribute("Favorite") and AutoDisplay.toolReadyToDisplay(inst) then
                     table.insert(tools, inst)
                 end
             end
@@ -971,9 +819,7 @@ local function collectDisplayableTools()
     return tools
 end
 
--- stand instances are CollectionService-tagged "GunDisplay"; ownership-nya
--- di attribute "BoughtBy" (userId) milik stand sendiri, bukan hierarki plot
-local function ownDisplayStands()
+function AutoDisplay.ownDisplayStands()
     local stands = {}
     local okTag, tagged = pcall(function()
         return game:GetService("CollectionService"):GetTagged("GunDisplay")
@@ -988,9 +834,7 @@ local function ownDisplayStands()
     return stands
 end
 
--- mirrors the game's own fits()/Accepts check (Pistol/Long/Any + edge case
--- Pistol-ke-stand-Long kalau orientasinya horizontal), dari StandButtonsClient
-local function standAccepts(tool, stand)
+function AutoDisplay.standAccepts(tool, stand)
     local recipeId = tool:GetAttribute("RecipeId")
     if typeof(recipeId) ~= "string" then return false end
     local accepts = stand:GetAttribute("Accepts")
@@ -1004,9 +848,7 @@ local function standAccepts(tool, stand)
     end
 end
 
--- argumen asli DisplayGun bukan stand, tapi .Value dari ObjectValue "Slot"
--- yang nempel di ProximityPrompt milik stand (confirmed dari onDisplay)
-local function resolveDisplaySlot(stand)
+function AutoDisplay.resolveDisplaySlot(stand)
     local prompt = stand:FindFirstChildWhichIsA("ProximityPrompt", true)
     if not prompt then return nil end
     local slotObj = prompt:FindFirstChild("Slot")
@@ -1014,14 +856,12 @@ local function resolveDisplaySlot(stand)
     return slotObj.Value
 end
 
-local function displayOneTool(tool, stand)
-    local slot = resolveDisplaySlot(stand)
+function AutoDisplay.displayOneTool(tool, stand)
+    local slot = AutoDisplay.resolveDisplaySlot(stand)
     if not slot then return false end
 
-    -- confirmed via debug: server nerima tool langsung dari Backpack, gak
-    -- butuh equip ke Character dulu -- gak kayak dugaan awal
     if tool:GetAttribute("Favorite") then
-        local okUnfav, unfavOk = pcall(function() return FavoriteGun:InvokeServer(tool, false) end)
+        local okUnfav, unfavOk = pcall(function() return AutoDisplay.FavoriteGun:InvokeServer(tool, false) end)
         if not (okUnfav and unfavOk) then
             return false
         end
@@ -1031,107 +871,107 @@ local function displayOneTool(tool, stand)
     return okD and success == true
 end
 
--- no client-side "is this stand occupied" tracking on purpose: the server is
--- the only source of truth for that (InvokeServer returns false if taken), so
--- we just try the next stand instead of caching stale occupancy state.
---
--- standAccepts (client-side Pistol/Long/Any guess) dibuang dari sini --
--- confirmed selalu salah baca attribute Accepts (selalu false), padahal
--- invoke langsung tanpa filter itu confirmed jalan. Server sendiri yang
--- validasi cocok/gaknya, jadi kita coba semua kombinasi tool x stand dan
--- biarkan InvokeServer yang mutusin.
-local function doOneDisplayAttempt()
-    local tools = collectDisplayableTools()
+function AutoDisplay.doOneAttempt()
+    local tools = AutoDisplay.collectDisplayableTools()
     if #tools == 0 then
-        updateDisplayStatus("Nothing to display")
+        AutoDisplay.updateStatus("Nothing to display")
         return
     end
 
-    local stands = ownDisplayStands()
+    local stands = AutoDisplay.ownDisplayStands()
     if #stands == 0 then
-        updateDisplayStatus("No display stands found on your plot")
+        AutoDisplay.updateStatus("No display stands found on your plot")
         return
     end
 
     for _, tool in ipairs(tools) do
         for _, stand in ipairs(stands) do
-            if displayOneTool(tool, stand) then
-                updateDisplayStatus("Displayed " .. tool.Name)
+            if AutoDisplay.displayOneTool(tool, stand) then
+                AutoDisplay.updateStatus("Displayed " .. tool.Name)
                 return
             end
         end
     end
-    updateDisplayStatus("No open stand fits your guns right now")
+    AutoDisplay.updateStatus("No open stand fits your guns right now")
 end
 
-----------------------------------------------------------------
--- AUTO ORDER
--- Baca attribute "BulkOrderSave" (JSON: {Gun, Skin, Count, Loaded, Phase}).
--- Dipecah jadi 4 toggle independen, masing2 tanggung jawab 1 fase doang,
--- biar gak nyangkut bareng-bareng kalau salah satu error:
---   1. Auto Accept Call  -- jawab telpon + terima deal order
---   2. Auto Fulfill      -- build -> paint -> deliver tool ke crate sampai Loaded>=Count
---   3. Auto Seal Crate   -- fase sealing/delivery/shipped (CrateAction begin+close/open)
---   4. Auto Collect Payment -- fase paid, collect duit di CollectPrompt
--- Semua tetap SATU attempt per panggilan, dipanggil master cycle -- bukan
--- loop sendiri, biar konsisten sama section lain.
-----------------------------------------------------------------
-local autoAcceptCallEnabled = false
-local autoAcceptCallStatus = "Stopped"
-local setAutoAcceptCallStatus = function() end
+local AutoOrder = {
+    acceptCallEnabled = false,
+    acceptCallStatus = "Stopped",
+    setAcceptCallStatus = function() end,
 
-local autoFulfillEnabled = false
-local autoFulfillStatus = "Stopped"
-local setAutoFulfillStatus = function() end
+    fulfillEnabled = false,
+    fulfillStatus = "Stopped",
+    setFulfillStatus = function() end,
 
-local autoSealEnabled = false
-local autoSealStatus = "Stopped"
-local setAutoSealStatus = function() end
+    sealEnabled = false,
+    sealStatus = "Stopped",
+    setSealStatus = function() end,
 
-local autoCollectPaymentEnabled = false
-local autoCollectPaymentStatus = "Stopped"
-local setAutoCollectPaymentStatus = function() end
+    collectPaymentEnabled = false,
+    collectPaymentStatus = "Stopped",
+    setCollectPaymentStatus = function() end,
 
-local function updateAcceptCallStatus(text)
-    autoAcceptCallStatus = text
-    setAutoAcceptCallStatus(text)
+    crateNextRetryAt = 0,
+    collectNextRetryAt = 0,
+    CRATE_ACTION_COOLDOWN = 2,
+    CRATE_NEAR_DISTANCE = 10,
+    deliverInFlight = false,
+    crateFiredFor = nil,
+
+    callConn = nil,
+    callBusy = false,
+    checkCallStateNow = function() end,
+}
+
+function AutoOrder.updateAcceptCallStatus(text)
+    AutoOrder.acceptCallStatus = text
+    AutoOrder.setAcceptCallStatus(text)
     if text:find("stopped", 1, true) then
         pcall(function() WindUI:Notify({ Title = "Auto Accept Call", Content = text, Icon = "info", Duration = 3 }) end)
     end
 end
 
-local function updateFulfillStatus(text)
-    autoFulfillStatus = text
-    setAutoFulfillStatus(text)
+function AutoOrder.updateFulfillStatus(text)
+    AutoOrder.fulfillStatus = text
+    AutoOrder.setFulfillStatus(text)
     if text:find("stopped", 1, true) then
         pcall(function() WindUI:Notify({ Title = "Auto Fulfill", Content = text, Icon = "info", Duration = 3 }) end)
     end
 end
 
-local function updateSealStatus(text)
-    autoSealStatus = text
-    setAutoSealStatus(text)
+function AutoOrder.updateSealStatus(text)
+    AutoOrder.sealStatus = text
+    AutoOrder.setSealStatus(text)
     if text:find("stopped", 1, true) then
         pcall(function() WindUI:Notify({ Title = "Auto Seal Crate", Content = text, Icon = "info", Duration = 3 }) end)
     end
 end
 
-local function updateCollectPaymentStatus(text)
-    autoCollectPaymentStatus = text
-    setAutoCollectPaymentStatus(text)
+function AutoOrder.updateCollectPaymentStatus(text)
+    AutoOrder.collectPaymentStatus = text
+    AutoOrder.setCollectPaymentStatus(text)
     if text:find("stopped", 1, true) then
         pcall(function() WindUI:Notify({ Title = "Auto Collect Payment", Content = text, Icon = "info", Duration = 3 }) end)
     end
 end
 
-local function getBulkOrder()
+function AutoOrder.getBulkOrder()
     local raw = LocalPlayer:GetAttribute("BulkOrderSave")
     if not raw then return nil end
     local okJ, data = pcall(HttpService.JSONDecode, HttpService, raw)
     return (okJ and type(data) == "table") and data or nil
 end
 
-local function countCarriedMatching(gunId, skinId)
+function AutoOrder.isFulfilling()
+    if not AutoOrder.fulfillEnabled then return false end
+    local order = AutoOrder.getBulkOrder()
+    if not order then return false end
+    if order.Phase ~= "load" and order.Phase ~= "pickup" then return false end
+    return (order.Loaded or 0) < (order.Count or 0)
+end
+
+function AutoOrder.countCarriedMatching(gunId, skinId)
     local count = 0
     local backpack = LocalPlayer:FindFirstChildOfClass("Backpack")
     local character = LocalPlayer.Character
@@ -1148,7 +988,7 @@ local function countCarriedMatching(gunId, skinId)
     return count
 end
 
-local function findUnpaintedToolFor(gunId)
+function AutoOrder.findUnpaintedToolFor(gunId)
     local backpack = LocalPlayer:FindFirstChildOfClass("Backpack")
     local character = LocalPlayer.Character
     for _, container in ipairs({ backpack, character }) do
@@ -1164,97 +1004,99 @@ local function findUnpaintedToolFor(gunId)
     return nil
 end
 
-local function getToyCrate()
+function AutoOrder.getToyCrate()
     local plot = Plots.mine()
     local root = plot and Plots.root(plot)
     return root and root:FindFirstChild("ToyCrate", true)
 end
 
-local function getCrateLoadPrompt()
-    local crate = getToyCrate()
+function AutoOrder.getCrateLoadPrompt()
+    local crate = AutoOrder.getToyCrate()
     local frame = crate and crate:FindFirstChild("ToyCrate_Frame")
-    -- CONFIRMED via decompile CrateClient: real prompt name is "CratePrompt",
-    -- not "LoadPrompt" -- old name never existed, so delivery never found the prompt
-    return frame and frame:FindFirstChild("CratePrompt"), crate
+    return frame and frame:FindFirstChild("LoadPrompt"), crate
 end
 
-local function teleportToCrate(toyCrate)
+function AutoOrder.teleportToCrate(toyCrate)
     local character = LocalPlayer.Character
     local hrp = character and character:FindFirstChild("HumanoidRootPart")
     if not hrp then return false end
-    hrp.CFrame = toyCrate:GetPivot() * CFrame.new(0, 0, 3)
+    local pivot = toyCrate:GetPivot()
+    if (hrp.Position - pivot.Position).Magnitude <= AutoOrder.CRATE_NEAR_DISTANCE then
+        return true
+    end
+    hrp.CFrame = pivot * CFrame.new(0, 0, 3)
     task.wait(0.3)
     return true
 end
 
--- cooldown state buat fase sealing/delivery/shipped -- jangan spam
--- begin/InvokeServer tiap master cycle tick (0.3s) abis sukses. begin kedua
--- dst emang wajar di-reject server (session udah abis), tapi spam-nya
--- sendiri kemungkinan ganggu server pas lagi proses transisi Phase ke step
--- berikutnya (confirmed: kalau dispam, Phase "shipped" bisa stuck gak
--- kunjung pindah ke "paid")
-local crateLastActedPhase = nil
-local crateNextRetryAt = 0
-local CRATE_ACTION_COOLDOWN = 6 -- detik, kasih waktu server proses transisi phase
-
--- fase "sealing"/"delivery"/"shipped": begin lalu close/open sesuai mode yang
--- dikembaliin server. CONFIRMED via decompile CrateClient/CrateMinigame
--- (Players.<name>.PlayerScripts.CrateClient): minigame nail (sealing) / crowbar
--- (delivery, DAN shipped/pry-open -- sama-sama lewat module minigame yang
--- sama) itu 100% cosmetic di client (sound, confetti, animasi tool doang,
--- lihat popNail/fire/lidOff) -- SERVER CUMA PEDULI dua invoke ini: "begin"
--- buat mulai sesi, lalu "close" (kalau mode "nail", v320 == true) atau "open"
--- (kalau mode "pry", v320 == false) buat nutup sesinya. Progress per-titik
--- nail/paku/drag sama sekali gak di-report ke server, jadi kita skip seluruh
--- simulasi UI dan langsung invoke dua-duanya. TIDAK PERLU fireproximityprompt
--- sama sekali di fase ini -- CratePrompt.Triggered di client cuma manggil
--- InvokeServer("begin") juga, yang udah kita panggil langsung.
---
--- PENTING: mode-nya ditentuin dari v320 (return value KEDUA dari "begin"),
--- BUKAN dari v319 (return value pertama, cuma bool sukses/gagal begin-nya).
-local function doOneCrateActionAttempt()
-    local toyCrate = getToyCrate()
-    if not toyCrate then
-        updateSealStatus("ToyCrate not found")
-        return false
-    end
-    if not teleportToCrate(toyCrate) then
-        updateSealStatus("HRP not found")
-        return false
-    end
-
-    local okBegin, startedOk, closeMode = pcall(function()
-        return CrateAction:InvokeServer("begin")
-    end)
-    if not okBegin then
-        warn("[AutoSeal] Crate begin failed: " .. tostring(startedOk))
-        updateSealStatus("Crate begin failed")
-        return false
-    end
-    if not startedOk then
-        -- server nolak "begin" (misal crate lagi dipake orang lain / state gak sesuai)
-        updateSealStatus("Crate begin rejected")
-        return false
-    end
-
-    -- closeMode true -> minigame "nail" (sealing), closeMode false -> minigame "pry" (delivery/shipped)
-    local nextAction = closeMode and "close" or "open"
-    local okNext, result = pcall(function()
-        return CrateAction:InvokeServer(nextAction)
-    end)
-    updateSealStatus(("Crate %s -> %s"):format(nextAction, tostring(okNext and result)))
-    return okNext and result
+function AutoOrder.getCratePrompt(toyCrate)
+    local frame = toyCrate:FindFirstChild("ToyCrate_Frame")
+    return frame and frame:FindFirstChild("CratePrompt")
 end
 
--- fase "paid": collect duit di CollectPrompt. Cari by Enabled + ActionText
--- match "collect", BUKAN nebak nama instance (nama "CollectPrompt" ternyata
--- gak reliable -- confirmed gagal kalau dicari by name doang)
-local function doOneCrateCollectAttempt()
-    local toyCrate = getToyCrate()
-    if not toyCrate then
-        updateCollectPaymentStatus("ToyCrate not found")
+function AutoOrder.leaveCrateUI()
+    local crateUI = LocalPlayer.PlayerGui:FindFirstChild("CrateUI")
+    if not crateUI then return false end
+    local leaveBtn = Shared.findButtonByNameAndText(crateUI, "TextButton", "LEAVE")
+    if leaveBtn then
+        Shared.clickButton(leaveBtn)
+        task.wait(0.4)
+        return true
+    end
+    return false
+end
+
+function AutoOrder.doOneCrateActionAttempt(actionPhase)
+    local action = (actionPhase == "sealing") and "close" or (actionPhase == "delivery") and "open" or nil
+    if not action then
+        AutoOrder.updateSealStatus("Unknown phase: " .. tostring(actionPhase))
         return false
     end
+
+    local toyCrate = AutoOrder.getToyCrate()
+    if not toyCrate then
+        AutoOrder.updateSealStatus("ToyCrate not found")
+        return false
+    end
+
+    if not AutoOrder.teleportToCrate(toyCrate) then
+        AutoOrder.updateSealStatus("HRP not found")
+        return false
+    end
+
+    local fireKey = actionPhase .. ":" .. tostring(LocalPlayer:GetAttribute("BulkOrderSave"))
+    if AutoOrder.crateFiredFor ~= fireKey then
+        local prompt = AutoOrder.getCratePrompt(toyCrate)
+        if prompt then
+            pcall(fireproximityprompt, prompt)
+            task.wait(0.5)
+        end
+        AutoOrder.crateFiredFor = fireKey
+    end
+
+    local okI, success = pcall(function()
+        return CrateAction:InvokeServer(action)
+    end)
+
+    if okI and success then
+        AutoOrder.updateSealStatus(("Invoked '%s'"):format(action))
+        AutoOrder.crateFiredFor = nil
+        task.wait(0.3)
+        AutoOrder.leaveCrateUI()
+        return true
+    end
+
+    AutoOrder.updateSealStatus(("Invoke '%s' failed/rejected"):format(action))
+    return false
+end
+
+function AutoOrder.doOneCrateCollectAttempt()
+    local toyCrate = AutoOrder.getToyCrate()
+    if not toyCrate then
+        AutoOrder.updateCollectPaymentStatus("ToyCrate not found")
+        return false
+    end
+
     local prompt = nil
     for _, desc in ipairs(toyCrate:GetDescendants()) do
         if desc:IsA("ProximityPrompt") and desc.Enabled then
@@ -1266,69 +1108,67 @@ local function doOneCrateCollectAttempt()
         end
     end
     if not prompt then
-        updateCollectPaymentStatus("Waiting for CollectPrompt")
+        AutoOrder.updateCollectPaymentStatus("Waiting for CollectPrompt")
         return false
     end
-    if not teleportToCrate(toyCrate) then
-        updateCollectPaymentStatus("HRP not found")
+
+    if not AutoOrder.teleportToCrate(toyCrate) then
+        AutoOrder.updateCollectPaymentStatus("HRP not found")
         return false
     end
-    pcall(fireproximityprompt, prompt)
+
+    local okP = pcall(fireproximityprompt, prompt)
+    if not okP then
+        AutoOrder.updateCollectPaymentStatus("fireproximityprompt failed")
+        return false
+    end
     task.wait(0.4)
-    updateCollectPaymentStatus("Collected payment")
+
+    AutoOrder.updateCollectPaymentStatus("Collected payment")
+    AutoOrder.leaveCrateUI()
     return true
 end
 
--- FIX: debounce biar prompt yang punya HoldDuration > 0 (beda sama prompt
--- di bench yang instant) gak kena re-fire tiap master cycle tick (0.3s)
--- sebelum hold sebelumnya kelar -- re-fire di tengah hold nge-reset
--- progress-nya, delivery gak pernah confirm.
-local deliverInFlight = false
-
-local function deliverOneToCrate()
-    if deliverInFlight then
-        return false -- attempt sebelumnya masih jalan, jangan numpuk fire baru
+function AutoOrder.deliverOneToCrate()
+    if AutoOrder.deliverInFlight then
+        return false
     end
 
-    local prompt, crate = getCrateLoadPrompt()
+    local prompt, crate = AutoOrder.getCrateLoadPrompt()
     if not (prompt and crate) then
-        updateFulfillStatus("CratePrompt/ToyCrate not found")
+        AutoOrder.updateFulfillStatus("LoadPrompt/ToyCrate not found")
         return false
     end
     if not prompt.Enabled then
-        updateFulfillStatus("CratePrompt not enabled yet (crate mungkin lagi dipake/full)")
+        AutoOrder.updateFulfillStatus("LoadPrompt not enabled yet (crate mungkin lagi dipake/full)")
         return false
     end
 
     local character = LocalPlayer.Character
     local hrp = character and character:FindFirstChild("HumanoidRootPart")
     if not hrp then
-        updateFulfillStatus("HRP not found")
+        AutoOrder.updateFulfillStatus("HRP not found")
         return false
     end
 
-    deliverInFlight = true
+    AutoOrder.deliverInFlight = true
     hrp.CFrame = crate:GetPivot() * CFrame.new(0, 0, 3)
     task.wait(0.3)
     local okP = pcall(fireproximityprompt, prompt)
     task.wait(math.max(prompt.HoldDuration or 0, 0) + 0.5)
-    deliverInFlight = false
+    AutoOrder.deliverInFlight = false
 
     return okP
 end
 
--- nentuin SATU langkah yang perlu diambil sekarang buat order ini -- gak
--- pernah ngegabungin build+paint dalam satu panggilan, biar step-nya rapi
--- dan kebaca jelas di status (build dulu sampai selesai, baru paint,
--- baru deliver -- bukan loncat-loncat dalam satu attempt)
-local function orderStep(gunId, skinId)
-    if countCarriedMatching(gunId, skinId) > 0 then
+function AutoOrder.orderStep(gunId, skinId)
+    if AutoOrder.countCarriedMatching(gunId, skinId) > 0 then
         return "deliver"
     end
 
-    local tool = findUnpaintedToolFor(gunId)
+    local tool = AutoOrder.findUnpaintedToolFor(gunId)
     if tool then
-        if skinId and findOwnedSkinById(skinId) then
+        if skinId and AutoPaint.findOwnedSkinById(skinId) then
             return "paint"
         end
         return "skin_missing"
@@ -1337,132 +1177,88 @@ local function orderStep(gunId, skinId)
     return "build"
 end
 
--- fase "sealing"/"delivery"/"shipped" dibungkus cooldown biar gak spam
--- begin/InvokeServer tiap master cycle tick (0.3s)
-local function handleCratePhaseWithCooldown(phase)
-    if phase ~= crateLastActedPhase then
-        -- phase baru/berubah -> reset, boleh langsung coba
-        crateLastActedPhase = nil
-        crateNextRetryAt = 0
-    end
-
-    if os.clock() < crateNextRetryAt then
-        updateSealStatus(("Crate action cooldown (%.0fs)"):format(crateNextRetryAt - os.clock()))
+function AutoOrder.handleCratePhaseWithCooldown(actionPhase)
+    if os.clock() < AutoOrder.crateNextRetryAt then
+        AutoOrder.updateSealStatus(("Crate action cooldown (%.0fs)"):format(AutoOrder.crateNextRetryAt - os.clock()))
         return
     end
 
-    local success = doOneCrateActionAttempt()
-    if success then
-        crateLastActedPhase = phase
-        crateNextRetryAt = os.clock() + CRATE_ACTION_COOLDOWN
+    if AutoOrder.doOneCrateActionAttempt(actionPhase) then
+        AutoOrder.crateNextRetryAt = os.clock() + AutoOrder.CRATE_ACTION_COOLDOWN
+    else
+        AutoOrder.crateNextRetryAt = os.clock() + AutoOrder.CRATE_ACTION_COOLDOWN
     end
 end
 
--- AUTO FULFILL: build -> paint -> deliver sampai Loaded>=Count. Toggle
--- terpisah dari Seal/Collect -- begitu order full, dia cuma lapor "filled,
--- waiting for seal" dan berhenti sendiri, GAK ikut nge-invoke CrateAction;
--- itu kerjaan toggle Auto Seal Crate yang independen.
-local function doOneFulfillAttempt()
-    local order = getBulkOrder()
+function AutoOrder.doOneFulfillAttempt()
+    local order = AutoOrder.getBulkOrder()
     if not order then
-        updateFulfillStatus("No active order")
+        AutoOrder.updateFulfillStatus("No active order")
         return
     end
 
     local phase = order.Phase
     if phase ~= "load" and phase ~= "pickup" then
-        updateFulfillStatus("Phase: " .. tostring(phase) .. " (not load)")
+        AutoOrder.updateFulfillStatus("Phase: " .. tostring(phase) .. " (not load)")
         return
     end
 
     if (order.Loaded or 0) >= (order.Count or 0) then
-        updateFulfillStatus(("Order filled (%d/%d), waiting for seal"):format(order.Loaded or 0, order.Count or 0))
+        AutoOrder.updateFulfillStatus(("Order filled (%d/%d), waiting for seal"):format(order.Loaded or 0, order.Count or 0))
         return
     end
 
     local gunId, skinId = order.Gun, order.Skin
-    local step = orderStep(gunId, skinId)
+    local step = AutoOrder.orderStep(gunId, skinId)
 
     if step == "deliver" then
-        updateFulfillStatus(("Delivering %s (%d/%d)"):format(gunId, order.Loaded or 0, order.Count or 0))
-        deliverOneToCrate()
+        AutoOrder.updateFulfillStatus(("Delivering %s (%d/%d)"):format(gunId, order.Loaded or 0, order.Count or 0))
+        AutoOrder.deliverOneToCrate()
     elseif step == "paint" then
-        local tool = findUnpaintedToolFor(gunId)
-        local skin = findOwnedSkinById(skinId)
-        updateFulfillStatus(("Painting %s -> %s"):format(gunId, skinId))
-        paintTool(tool, skin)
+        local tool = AutoOrder.findUnpaintedToolFor(gunId)
+        local skin = AutoPaint.findOwnedSkinById(skinId)
+        AutoOrder.updateFulfillStatus(("Painting %s -> %s"):format(gunId, skinId))
+        AutoPaint.paintTool(tool, skin)
     elseif step == "skin_missing" then
-        updateFulfillStatus(("Skin '%s' not owned"):format(tostring(skinId)))
-    else -- "build"
-        updateFulfillStatus(("Building %s (%s)"):format(gunId, tostring(skinId)))
-        patchAllStages()
-        if openBench() then
-            startBuildForGun(gunId)
-            waitForBuildResult(8)
-            clickFinishButton() -- collect gun-nya, sama kayak Auto Build Main
+        AutoOrder.updateFulfillStatus(("Skin '%s' not owned"):format(tostring(skinId)))
+    else
+        AutoOrder.updateFulfillStatus(("Building %s (%s)"):format(gunId, tostring(skinId)))
+        AutoBuild.patchAllStages()
+        if AutoBuild.openBench() then
+            AutoBuild.startBuildForGun(gunId)
+            AutoBuild.waitForBuildResult(8)
+            AutoBuild.clickFinishButton()
         end
     end
 end
 
--- AUTO SEAL CRATE: fase sealing/delivery/shipped doang (CrateAction
--- begin+close/open). Independen dari Fulfill -- jalan sendiri begitu order
--- udah full, gak peduli siapa yang ngisi crate-nya.
-local function doOneSealAttempt()
-    local order = getBulkOrder()
+function AutoOrder.doOneSealAttempt()
+    local order = AutoOrder.getBulkOrder()
     if not order then
-        updateSealStatus("No active order")
+        AutoOrder.crateNextRetryAt = 0
+        AutoOrder.updateSealStatus("No active order")
         return
     end
 
     local phase = order.Phase
     if phase == "sealing" or phase == "delivery" or phase == "shipped" then
-        handleCratePhaseWithCooldown(phase)
+        local actionPhase = (phase == "shipped") and "delivery" or phase
+        AutoOrder.handleCratePhaseWithCooldown(actionPhase)
     else
-        updateSealStatus("Phase: " .. tostring(phase) .. " (not seal-ready)")
+        AutoOrder.crateNextRetryAt = 0
+        AutoOrder.updateSealStatus("Phase: " .. tostring(phase) .. " (not seal-ready)")
     end
 end
 
--- AUTO COLLECT PAYMENT: fase paid doang.
-local function doOneCollectPaymentAttempt()
-    local order = getBulkOrder()
-    if not order then
-        updateCollectPaymentStatus("No active order")
+function AutoOrder.doOneCollectPaymentAttempt()
+    if os.clock() < AutoOrder.collectNextRetryAt then
+        AutoOrder.updateCollectPaymentStatus(("Cooldown (%.0fs)"):format(AutoOrder.collectNextRetryAt - os.clock()))
         return
     end
 
-    if order.Phase == "paid" then
-        doOneCrateCollectAttempt()
-    else
-        updateCollectPaymentStatus("Phase: " .. tostring(order.Phase) .. " (not paid yet)")
-    end
+    AutoOrder.doOneCrateCollectAttempt()
+    AutoOrder.collectNextRetryAt = os.clock() + AutoOrder.CRATE_ACTION_COOLDOWN
 end
-
-----------------------------------------------------------------
--- AUTO ACCEPT CALL (sebelumnya "Auto Call")
--- "BulkOrder" DI SINI itu INSTANCE telepon (attribute "State":
--- ringing/talking), BEDA sama attribute "BulkOrderSave" di atas yang cuma
--- snapshot JSON order yang LAGI AKTIF. Alurnya: telpon masuk (State=
--- "ringing") -> jawab -> "talking" -> terima deal -> abis itu baru
--- BulkOrderSave keisi dan doOneFulfillAttempt yang eksekusi. Toggle-nya
--- SENDIRI (autoAcceptCallEnabled), independen dari 3 toggle order lainnya.
---
--- GUESS, BELUM PERNAH DITES IN-GAME: path remote ini (instance "BulkOrder"
--- di bawah Plots.mine(), remote "BulkOrderAction" dengan action string
--- "answer"/"accept") hasil Tier 3 decompile doang, beda sama
--- DisplayGun/RollAttachment di atas yang udah "confirmed via debug". Makanya
--- dibungkus pcall ketat + warn kalau hookup-nya gagal, dan fulfillment Auto
--- Fulfill di atas tetep jalan normal walau Auto Accept Call gagal connect/invoke.
---
--- WaitForChild TANPA timeout di top-level bisa nge-hang SELAMANYA kalau
--- instance BulkOrder belum ada pas plot baru di-assign -- bukan cuma lambat,
--- bikin seluruh script gak pernah nyampe ke GUI. Makanya: (1) semua
--- WaitForChild di-kasih timeout 10s, (2) seluruh hookup dibungkus task.spawn
--- biar GUI tetep muncul normal gak peduli hookup ini sukses, gagal, atau
--- masih nunggu.
-----------------------------------------------------------------
-local callConn = nil
-local callBusy = false -- debounce per-invoke, pola sama kayak guard lain di script ini
-local checkCallStateNow = function() end -- no-op sampai hookup selesai; toggle Auto Accept Call aman manggil ini kapan aja
 
 task.spawn(function()
     local okBO, BulkOrderCall = pcall(function()
@@ -1480,224 +1276,392 @@ task.spawn(function()
     end
 
     local function invokeCallAction(action)
-        if callBusy then return false end
-        callBusy = true
-        local ok, success = pcall(function()
+        if AutoOrder.callBusy then return false end
+        AutoOrder.callBusy = true
+        local ok2, success = pcall(function()
             return BulkOrderAction:InvokeServer(action)
         end)
-        callBusy = false
-        return ok and success == true
+        AutoOrder.callBusy = false
+        return ok2 and success == true
     end
 
-    -- FIX: section ini sebelumnya manggil autoOrderEnabled/updateOrderStatus,
-    -- dua-duanya gak pernah didefinisiin di script ini -- dipatchin manggil
-    -- autoAcceptCallEnabled/updateAcceptCallStatus, konsisten sama toggle
-    -- "Auto Accept Call" yang beneran ada
     local function onBulkOrderStateChanged()
-        if not autoAcceptCallEnabled then return end -- Auto Accept Call toggle-nya sendiri
+        if not AutoOrder.acceptCallEnabled then return end
         local state = BulkOrderCall:GetAttribute("State")
 
         if state == "ringing" then
-            updateAcceptCallStatus("Incoming call, answering...")
-            updateAcceptCallStatus(invokeCallAction("answer") and "Call answered, waiting for offer..." or "Answer failed")
+            AutoOrder.updateAcceptCallStatus("Incoming call, answering...")
+            AutoOrder.updateAcceptCallStatus(invokeCallAction("answer") and "Call answered, waiting for offer..." or "Answer failed")
         elseif state == "talking" and BulkOrderCall:GetAttribute("Talking") == LocalPlayer.UserId then
-            updateAcceptCallStatus("Accepting deal...")
-            updateAcceptCallStatus(invokeCallAction("accept") and "Deal accepted" or "Accept failed")
+            AutoOrder.updateAcceptCallStatus("Accepting deal...")
+            AutoOrder.updateAcceptCallStatus(invokeCallAction("accept") and "Deal accepted" or "Accept failed")
         end
     end
 
-    checkCallStateNow = onBulkOrderStateChanged
-    callConn = BulkOrderCall:GetAttributeChangedSignal("State"):Connect(onBulkOrderStateChanged)
+    AutoOrder.checkCallStateNow = onBulkOrderStateChanged
+    AutoOrder.callConn = BulkOrderCall:GetAttributeChangedSignal("State"):Connect(onBulkOrderStateChanged)
 end)
 
-----------------------------------------------------------------
--- AUTO COLLECT CASH
--- Bukan loop/polling -- cukup satu InvokeServer dan server nyimpen attribute
--- Setting_NoAutoCollect persisten. Key-nya "Inverted" (lihat SettingsClient),
--- jadi value false = Auto Collect ON, true = OFF. Toggle manual di GUI,
--- bukan auto-enable saat load.
-----------------------------------------------------------------
-local function setAutoCollectCash(enabled)
-    local ok, result = pcall(function()
+local AutoCollectCash = {}
+
+function AutoCollectCash.set(enabled)
+    local ok2, result = pcall(function()
         return DartsAction:InvokeServer("setting", "NoAutoCollect", not enabled)
     end)
-    return ok and result == true
+    return ok2 and result == true
 end
 
-----------------------------------------------------------------
--- AUTO COLLECT TILL
--- Teleport ke ToyTill lalu fireproximityprompt, TAPI cuma kalau Cash >=
--- threshold (default 1000). Dikasih cooldown sendiri (bukan tiap 0.3s
--- cycle) biar gak nyentak-nyentak posisi karakter/fire prompt
--- berkali-kali padahal cash belum nambah signifikan.
-----------------------------------------------------------------
-local autoCollectTillEnabled = false
-local autoCollectTillStatus = "Stopped"
-local setAutoCollectTillStatus = function() end
-local COLLECT_CASH_THRESHOLD = 1000
-local COLLECT_RETRY_INTERVAL = 5 -- jeda antar attempt, biar gak spam tiap 0.3s cycle
-local nextCollectAt = 0
+local AutoCollectTill = {
+    enabled = false,
+    status = "Stopped",
+    setStatus = function() end,
+    COLLECT_CASH_THRESHOLD = 1000,
+    COLLECT_RETRY_INTERVAL = 5,
+    nextCollectAt = 0,
+    cachedTill = nil,
+    cachedTillPlotId = nil,
+}
 
--- cache ToyTill per plot -- deep search (FindFirstChild recursive) gak perlu
--- diulang tiap 5 detik selama plotId sama & instance-nya masih hidup
-local cachedTill, cachedTillPlotId = nil, nil
-
-local function updateCollectTillStatus(text)
-    autoCollectTillStatus = text
-    setAutoCollectTillStatus(text)
+function AutoCollectTill.updateStatus(text)
+    AutoCollectTill.status = text
+    AutoCollectTill.setStatus(text)
     if text:find("stopped", 1, true) then
         pcall(function() WindUI:Notify({ Title = "Auto Collect Till", Content = text, Icon = "info", Duration = 3 }) end)
     end
 end
 
-local function currentCash()
+function AutoCollectTill.currentCash()
     local leaderstats = LocalPlayer:FindFirstChild("leaderstats")
     local cashStat = leaderstats and leaderstats:FindFirstChild("Cash")
     return cashStat and cashStat.Value or 0
 end
 
-local function getTill(plot, plotId)
-    if cachedTill and cachedTillPlotId == plotId and cachedTill.Parent then
-        return cachedTill
+function AutoCollectTill.getTill(plot, plotId)
+    if AutoCollectTill.cachedTill and AutoCollectTill.cachedTillPlotId == plotId and AutoCollectTill.cachedTill.Parent then
+        return AutoCollectTill.cachedTill
     end
-    cachedTill = plot:FindFirstChild("ToyTill", true)
-    cachedTillPlotId = plotId
-    return cachedTill
+    AutoCollectTill.cachedTill = plot:FindFirstChild("ToyTill", true)
+    AutoCollectTill.cachedTillPlotId = plotId
+    return AutoCollectTill.cachedTill
 end
 
-local function doOneCollectTillAttempt()
-    local cash = currentCash()
-    if cash < COLLECT_CASH_THRESHOLD then
-        updateCollectTillStatus("Waiting (" .. money(cash) .. " / " .. money(COLLECT_CASH_THRESHOLD) .. ")")
+function AutoCollectTill.doOneAttempt()
+    local cash = AutoCollectTill.currentCash()
+    if cash < AutoCollectTill.COLLECT_CASH_THRESHOLD then
+        AutoCollectTill.updateStatus("Waiting (" .. money(cash) .. " / " .. money(AutoCollectTill.COLLECT_CASH_THRESHOLD) .. ")")
         return
     end
 
     local plotId = LocalPlayer:GetAttribute("PlotId")
     local plot = workspace.Plots:FindFirstChild("Plot" .. tostring(plotId))
     if not plot then
-        updateCollectTillStatus("Plot not found")
+        AutoCollectTill.updateStatus("Plot not found")
         return
     end
 
-    local till = getTill(plot, plotId)
+    local till = AutoCollectTill.getTill(plot, plotId)
     if not till then
-        updateCollectTillStatus("ToyTill not found")
+        AutoCollectTill.updateStatus("ToyTill not found")
         return
     end
 
     local prompt = till:FindFirstChildWhichIsA("ProximityPrompt", true)
     if not prompt then
-        updateCollectTillStatus("Prompt not found")
+        AutoCollectTill.updateStatus("Prompt not found")
         return
     end
 
     local character = LocalPlayer.Character
     local hrp = character and character:FindFirstChild("HumanoidRootPart")
     if not hrp then
-        updateCollectTillStatus("HRP not found")
+        AutoCollectTill.updateStatus("HRP not found")
         return
     end
 
-    -- skip kalau karakter lagi gerak (dikontrol manual atau fitur lain lagi
-    -- jalanin movement) -- jangan teleport di atas aksi yang lagi berlangsung
     local humanoid = character:FindFirstChildOfClass("Humanoid")
     if humanoid and humanoid.MoveDirection.Magnitude > 0 then
-        updateCollectTillStatus("Skipped (character moving)")
+        AutoCollectTill.updateStatus("Skipped (character moving)")
         return
     end
 
     hrp.CFrame = till:GetPivot() * CFrame.new(0, 0, 3)
     task.wait(0.3)
     pcall(fireproximityprompt, prompt)
-    updateCollectTillStatus("Collected at " .. money(cash))
+    AutoCollectTill.updateStatus("Collected at " .. money(cash))
 end
 
-----------------------------------------------------------------
--- MASTER CYCLE
--- Build & Fulfill DIBAGI SATU guard yang sama (benchBusy), bukan dua guard
--- terpisah -- keduanya make resource yang sama persis (AssemblyBench +
--- teleport HRP ke sana), jadi kalau Auto Build (Main) sama Auto Fulfill
--- dinyalain BARENGAN, dua thread beda itu bisa nabrak: sama-sama teleport
--- HRP ke bench, buka AssemblyUI, klik card gun yang beda, dalam waktu
--- hampir bersamaan -- bukan cuma starvation, tapi race condition beneran di
--- UI/posisi karakter. Dengan satu guard, siapa yang dapet duluan yang jalan,
--- yang satu lagi nunggu attempt itu kelar (max ~8 detik, dari
--- waitForBuildResult) baru jalan. Paint/Attach/Display/Roll/Seal/Collect
--- Payment aman tetep di loop utama karena masing-masing udah SATU attempt
--- pendek per panggilan, bukan nunggu hasil server lama, dan gak nyentuh bench.
---
--- FIX: sebelumnya loop ini manggil autoOrderEnabled/spawnOrderAttempt, yang
--- gak pernah didefinisiin -- dipatchin manggil 3 toggle order yang beneran
--- ada (autoFulfillEnabled/autoSealEnabled/autoCollectPaymentEnabled). Auto
--- Accept Call gak perlu polling di sini -- dia event-driven lewat
--- GetAttributeChangedSignal di atas.
-----------------------------------------------------------------
-local benchBusy = false
+local AutoUpgrade = {
+    toolEnabled = false,
+    toolStatus = "Stopped",
+    setToolStatus = function() end,
+    toolExcluded = {}, -- [toolId] = true kalau user matiin kategori ini di dropdown
+
+    shopEnabled = false,
+    shopStatus = "Stopped",
+    setShopStatus = function() end,
+    shopExcluded = {}, -- [upgradeId] = true kalau user matiin kategori ini di dropdown
+
+    staffEnabled = false,
+    staffStatus = "Stopped",
+    setStaffStatus = function() end,
+    staffExcluded = {}, -- [staffId] = true kalau user matiin staff ini di dropdown
+
+    UPGRADE_CALL_COOLDOWN = 0.25,
+    toolNextRetryAt = 0,
+    shopNextRetryAt = 0,
+    staffNextRetryAt = 0,
+}
+
+function AutoUpgrade.updateToolStatus(text)
+    AutoUpgrade.toolStatus = text
+    AutoUpgrade.setToolStatus(text)
+    if text:find("stopped", 1, true) then
+        pcall(function() WindUI:Notify({ Title = "Auto Tool Upgrades", Content = text, Icon = "info", Duration = 3 }) end)
+    end
+end
+
+function AutoUpgrade.updateShopStatus(text)
+    AutoUpgrade.shopStatus = text
+    AutoUpgrade.setShopStatus(text)
+    if text:find("stopped", 1, true) then
+        pcall(function() WindUI:Notify({ Title = "Auto Store Upgrades", Content = text, Icon = "info", Duration = 3 }) end)
+    end
+end
+
+function AutoUpgrade.updateStaffStatus(text)
+    AutoUpgrade.staffStatus = text
+    AutoUpgrade.setStaffStatus(text)
+    if text:find("stopped", 1, true) then
+        pcall(function() WindUI:Notify({ Title = "Auto Staff Training", Content = text, Icon = "info", Duration = 3 }) end)
+    end
+end
+
+-- Semua tool yang masih punya level tersisa & belum di-exclude user.
+function AutoUpgrade.upgradableToolList()
+    local list = {}
+    for _, tool in ipairs(AutoUpgrade.ToolUpgradesCfg.List) do
+        if not AutoUpgrade.toolExcluded[tool.Id] then
+            local maxLv = AutoUpgrade.ToolUpgradesCfg.maxLevel(tool.Id)
+            if AutoUpgrade.ToolUpgradesCfg.level(LocalPlayer, tool.Id) < maxLv then
+                table.insert(list, tool)
+            end
+        end
+    end
+    return list
+end
+
+function AutoUpgrade.doOneToolAttempt()
+    if os.clock() < AutoUpgrade.toolNextRetryAt then return end
+
+    local candidates = AutoUpgrade.upgradableToolList()
+    if #candidates == 0 then
+        AutoUpgrade.updateToolStatus("All tools maxed")
+        AutoUpgrade.toolEnabled = false
+        return
+    end
+
+    -- Coba satu-satu: kalau satu gagal (misal cash kurang), lanjut ke
+    -- kandidat berikutnya yang lebih murah, jangan langsung stop semuanya.
+    for _, tool in ipairs(candidates) do
+        local okI, success = pcall(function()
+            return AutoUpgrade.UpgradeTool:InvokeServer(tool.Id)
+        end)
+        if okI and success then
+            AutoUpgrade.updateToolStatus("Upgraded " .. tool.Id)
+            AutoUpgrade.toolNextRetryAt = os.clock() + AutoUpgrade.UPGRADE_CALL_COOLDOWN
+            return
+        end
+    end
+
+    AutoUpgrade.updateToolStatus("Stopped (no affordable tool upgrade left)")
+    AutoUpgrade.toolEnabled = false
+end
+
+-- Semua upgrade yang masih punya level tersisa & belum di-exclude user,
+-- urut sesuai List (buat UI dropdown / listing, bukan buat nentuin giliran).
+function AutoUpgrade.upgradableShopList()
+    local list = {}
+    for _, upgrade in ipairs(AutoUpgrade.ShopUpgradesCfg.List) do
+        if not AutoUpgrade.shopExcluded[upgrade.Id] then
+            local maxLv = AutoUpgrade.ShopUpgradesCfg.maxLevel(upgrade.Id)
+            if AutoUpgrade.ShopUpgradesCfg.level(upgrade.Id, LocalPlayer) < maxLv then
+                table.insert(list, upgrade)
+            end
+        end
+    end
+    return list
+end
+
+function AutoUpgrade.doOneShopAttempt()
+    if os.clock() < AutoUpgrade.shopNextRetryAt then return end
+
+    local candidates = AutoUpgrade.upgradableShopList()
+    if #candidates == 0 then
+        AutoUpgrade.updateShopStatus("All store upgrades maxed")
+        AutoUpgrade.shopEnabled = false
+        return
+    end
+
+    -- Server bisa nolak karena 3 alasan beda (lihat TabletClient decompile):
+    -- "far" (kejauhan dari lokasi upgrade), "darts" (currency kedua kurang,
+    -- bukan cuma Cash), atau alasan lain / cash kurang (default).
+    -- "far" artinya SEMUA kategori bakal gagal juga (posisi sama), jadi
+    -- langsung stop loop & kasih status yang jelas -- jangan buang2 call
+    -- ke semua kandidat kalau penyebabnya emang posisi.
+    -- "darts"/lainnya spesifik per-kategori, jadi lanjut ke kandidat berikutnya.
+    local lastReason = "Can't upgrade"
+    for _, upgrade in ipairs(candidates) do
+        local okI, success, reason = pcall(function()
+            return AutoUpgrade.UpgradeShop:InvokeServer(upgrade.Id)
+        end)
+        if okI and success then
+            AutoUpgrade.updateShopStatus("Upgraded " .. upgrade.Id)
+            AutoUpgrade.shopNextRetryAt = os.clock() + AutoUpgrade.UPGRADE_CALL_COOLDOWN
+            return
+        end
+        if okI then
+            lastReason = reason == "far" and "far"
+                or (reason == "darts" and "darts" or "Can't upgrade")
+            if reason == "far" then
+                break -- semua kategori di plot yang sama, percuma lanjut
+            end
+        end
+    end
+
+    local msg = (lastReason == "far" and "Too far from upgrade counter")
+        or (lastReason == "darts" and "Not enough darts for any upgrade")
+        or "Stopped (not enough cash for any upgrade)"
+    AutoUpgrade.updateShopStatus(msg)
+    AutoUpgrade.shopEnabled = false
+end
+
+-- Semua {staffId, skillId} yang masih bisa di-train & staff-nya belum
+-- di-exclude user (hired + skill belum max level).
+function AutoUpgrade.upgradableStaffSkillList()
+    local list = {}
+    for _, staff in ipairs(AutoUpgrade.StaffTrainingCfg.List) do
+        if not AutoUpgrade.staffExcluded[staff.Id]
+            and AutoUpgrade.StaffTrainingCfg.hired(staff.Id, LocalPlayer) then
+            for _, skill in ipairs(staff.Skills) do
+                local maxLv = #skill.Value
+                if AutoUpgrade.StaffTrainingCfg.level(staff.Id, skill.Id, LocalPlayer) < maxLv then
+                    table.insert(list, { staffId = staff.Id, skillId = skill.Id })
+                end
+            end
+        end
+    end
+    return list
+end
+
+function AutoUpgrade.doOneStaffAttempt()
+    if os.clock() < AutoUpgrade.staffNextRetryAt then return end
+
+    local candidates = AutoUpgrade.upgradableStaffSkillList()
+    if #candidates == 0 then
+        AutoUpgrade.updateStaffStatus("All hired staff fully trained")
+        AutoUpgrade.staffEnabled = false
+        return
+    end
+
+    -- Coba satu-satu: kalau satu gagal (misal cash kurang), lanjut ke
+    -- kandidat berikutnya yang lebih murah, jangan langsung stop semuanya.
+    for _, cand in ipairs(candidates) do
+        local okI, success = pcall(function()
+            return AutoUpgrade.TrainStaff:InvokeServer(cand.staffId, cand.skillId)
+        end)
+        if okI and success then
+            AutoUpgrade.updateStaffStatus(("Trained %s.%s"):format(cand.staffId, cand.skillId))
+            AutoUpgrade.staffNextRetryAt = os.clock() + AutoUpgrade.UPGRADE_CALL_COOLDOWN
+            return
+        end
+    end
+
+    AutoUpgrade.updateStaffStatus("Stopped (no affordable training left)")
+    AutoUpgrade.staffEnabled = false
+end
+
+-- dependencies di-load lazy & dibungkus pcall: kalau GunAssembly/StandShop
+-- beda struktur di game ini, ketiga toggle tetep nolak enable secara aman
+-- (lewat guard di startToolUpgrades/dll) daripada bikin seluruh script
+-- gagal load gara-gara satu WaitForChild yang nyangkut
+local okUpgradeDeps, upgradeDepsErr = pcall(function()
+    local StandShop = ReplicatedStorage:WaitForChild("StandShop")
+    AutoUpgrade.ToolUpgradesCfg = require(GunAssembly:WaitForChild("ToolUpgrades"))
+    AutoUpgrade.ShopUpgradesCfg = require(StandShop:WaitForChild("ShopUpgrades"))
+    AutoUpgrade.StaffTrainingCfg = require(StandShop:WaitForChild("StaffTraining"))
+    AutoUpgrade.UpgradeTool = GunAssembly:WaitForChild("UpgradeTool")
+    AutoUpgrade.UpgradeShop = StandShop:WaitForChild("UpgradeShop")
+    AutoUpgrade.TrainStaff = StandShop:WaitForChild("TrainStaff")
+end)
+if not okUpgradeDeps then
+    warn("[AutoUpgrade] Dependencies gagal di-load: " .. tostring(upgradeDepsErr))
+end
 
 local function spawnBuildAttempt()
-    if benchBusy then return end -- bench lagi dipake (entah sama Build sendiri atau Fulfill), jangan numpuk thread baru
-    benchBusy = true
+    if Shared.benchBusy then return end
+    Shared.benchBusy = true
     task.spawn(function()
-        local okB, errB = pcall(doOneBuildAttempt)
+        local okB, errB = pcall(AutoBuild.doOneAttempt)
         if not okB then
             warn("[AutoBuild] " .. tostring(errB))
         end
-        benchBusy = false
+        Shared.benchBusy = false
     end)
 end
 
 local function spawnFulfillAttempt()
-    if benchBusy then return end -- bench lagi dipake (entah sama Fulfill sendiri atau Build Main), jangan numpuk thread baru
-    benchBusy = true
+    if Shared.benchBusy then return end
+    Shared.benchBusy = true
     task.spawn(function()
-        local okF, errF = pcall(doOneFulfillAttempt)
+        local okF, errF = pcall(AutoOrder.doOneFulfillAttempt)
         if not okF then
             warn("[AutoFulfill] " .. tostring(errF))
         end
-        benchBusy = false
+        Shared.benchBusy = false
     end)
 end
 
 local function runMasterCycle()
     while alive do
-        if autoBuildEnabled or autoPaintEnabled or autoAttachEnabled or autoRollEnabled or autoDisplayEnabled
-            or autoFulfillEnabled or autoSealEnabled or autoCollectPaymentEnabled or autoCollectTillEnabled then
-            if autoBuildEnabled then spawnBuildAttempt() end
-            if autoFulfillEnabled then spawnFulfillAttempt() end
-            if autoSealEnabled then doOneSealAttempt() end
-            if autoCollectPaymentEnabled then doOneCollectPaymentAttempt() end
-            if autoPaintEnabled then doOnePaintAttempt() end
-            if autoAttachEnabled then doOneAttachAttempt() end
-            if autoRollEnabled and os.clock() >= nextRollAt then
-                local selfManaged = doOneRollAttempt()
+        if AutoBuild.enabled or AutoPaint.enabled or AutoAttach.enabled or AutoRoll.enabled
+            or AutoDisplay.enabled or AutoOrder.fulfillEnabled or AutoOrder.sealEnabled
+            or AutoOrder.collectPaymentEnabled or AutoCollectTill.enabled
+            or AutoUpgrade.toolEnabled or AutoUpgrade.shopEnabled or AutoUpgrade.staffEnabled then
+            local fulfilling = AutoOrder.isFulfilling()
+            if AutoBuild.enabled and not fulfilling then spawnBuildAttempt() end
+            if AutoOrder.fulfillEnabled then spawnFulfillAttempt() end
+            if AutoPaint.enabled and not fulfilling then AutoPaint.doOneAttempt() end
+            if AutoAttach.enabled and not fulfilling then AutoAttach.doOneAttempt() end
+            if AutoOrder.sealEnabled then AutoOrder.doOneSealAttempt() end
+            if AutoOrder.collectPaymentEnabled then AutoOrder.doOneCollectPaymentAttempt() end
+            if AutoRoll.enabled and os.clock() >= AutoRoll.nextRollAt then
+                local selfManaged = AutoRoll.doOneAttempt()
                 if not selfManaged then
-                    nextRollAt = os.clock() + currentRollCooldown()
+                    AutoRoll.nextRollAt = os.clock() + AutoRoll.currentCooldown()
                 end
             end
-            if autoDisplayEnabled and os.clock() >= nextDisplayAt then
-                doOneDisplayAttempt()
-                nextDisplayAt = os.clock() + DISPLAY_RETRY_INTERVAL
+            if AutoDisplay.enabled and not fulfilling and os.clock() >= AutoDisplay.nextDisplayAt then
+                AutoDisplay.doOneAttempt()
+                AutoDisplay.nextDisplayAt = os.clock() + AutoDisplay.DISPLAY_RETRY_INTERVAL
             end
-            -- skip kalau bench lagi dipake (Build/Fulfill) -- jangan teleport
-            -- nabrak sesi assembly yang lagi jalan
-            if autoCollectTillEnabled and not benchBusy and os.clock() >= nextCollectAt then
-                doOneCollectTillAttempt()
-                nextCollectAt = os.clock() + COLLECT_RETRY_INTERVAL
+            if AutoCollectTill.enabled and not Shared.benchBusy and os.clock() >= AutoCollectTill.nextCollectAt then
+                AutoCollectTill.doOneAttempt()
+                AutoCollectTill.nextCollectAt = os.clock() + AutoCollectTill.COLLECT_RETRY_INTERVAL
             end
+            if AutoUpgrade.toolEnabled then AutoUpgrade.doOneToolAttempt() end
+            if AutoUpgrade.shopEnabled then AutoUpgrade.doOneShopAttempt() end
+            if AutoUpgrade.staffEnabled then AutoUpgrade.doOneStaffAttempt() end
             task.wait(0.3)
         else
-            task.wait(1) -- idle, gak ada fase yang nyala, gak usah kerja sia-sia
+            task.wait(1)
         end
     end
 end
 task.spawn(runMasterCycle)
 
--- =====================================================================
--- GUI
--- =====================================================================
+local UI = {}
 
--- picks the first icon name that really exists in WindUI's icon set
-local function icon(...)
+function UI.icon(...)
     for _, name in ipairs({ ... }) do
         local okI, found = pcall(WindUI.Creator.Icon, name)
         if okI and found then return name end
@@ -1705,9 +1669,22 @@ local function icon(...)
     return "info"
 end
 
-local function pickValue(v)
+function UI.pickValue(v)
     if type(v) == "table" then v = v.Title or v.Name or v[1] end
     return tostring(v)
+end
+
+function UI.section(tab, title, iconName)
+    return tab:Section({ Title = title, Icon = UI.icon(iconName), Box = true, BoxBorder = true, Opened = false })
+end
+
+function UI.openSection(tab, title, iconName)
+    return tab:Section({ Title = title, Icon = UI.icon(iconName), Box = true, BoxBorder = true, Opened = true })
+end
+
+function UI.copyLink(name, link)
+    pcall(function() setclipboard(link) end)
+    WindUI:Notify({ Title = name, Content = "Link copied to clipboard!", Icon = "check", Duration = 2 })
 end
 
 WindUI:AddTheme({
@@ -1749,7 +1726,7 @@ local Window = WindUI:CreateWindow({
     Icon = "youtube",
     Theme = "RansBlox",
     NewElements = true,
-    Folder = HUB_NAME, -- needed for ConfigManager (auto-save settings)
+    Folder = HUB_NAME,
     Size = UDim2.fromOffset(560, 360),
     Radius = 20,
     ElementsRadius = 16,
@@ -1770,42 +1747,23 @@ local Window = WindUI:CreateWindow({
     ToggleKey = Enum.KeyCode.RightControl,
 })
 
--- version tag + a green "FREE" tag next to it
 Window:Tag({ Title = VERSION, Icon = "youtube", Color = Color3.fromHex("#FF8200"), Border = true })
 Window:Tag({ Title = "FREE", Icon = "badge-check", Color = Color3.fromHex("#22C55E"), Border = true })
 
--- FIX: nambahin Tabs.Order -- sebelumnya cuma Home/Main/Misc, padahal GUI di
--- bawah butuh tab ini buat naruh 4 toggle order yang dipecah
 local Tabs = {}
-Tabs.Home  = Window:Tab({ Title = "Home",  Icon = icon("house", "home"),         IconColor = Color3.fromHex("#FF8200"), IconShape = "Circle" })
-Tabs.Auto  = Window:Tab({ Title = "Main",  Icon = icon("wrench", "hammer", "house"), IconColor = Color3.fromHex("#FF8200"), IconShape = "Circle" })
-Tabs.Order = Window:Tab({ Title = "Order", Icon = icon("package", "box"),        IconColor = Color3.fromHex("#FF8200"), IconShape = "Circle" })
-Tabs.Misc  = Window:Tab({ Title = "Misc",  Icon = icon("info"),                  IconColor = Color3.fromHex("#FF8200"), IconShape = "Circle" })
+Tabs.Home = Window:Tab({ Title = "Home", Icon = UI.icon("house", "home"),   IconColor = Color3.fromHex("#FF8200"), IconShape = "Circle" })
+Tabs.Auto = Window:Tab({ Title = "Main", Icon = UI.icon("wrench", "hammer", "house"), IconColor = Color3.fromHex("#FF8200"), IconShape = "Circle" })
+Tabs.Upgrades = Window:Tab({ Title = "Upgrades", Icon = UI.icon("trending-up", "arrow-up-circle", "wrench"), IconColor = Color3.fromHex("#FF8200"), IconShape = "Circle" })
+Tabs.Misc = Window:Tab({ Title = "Misc", Icon = UI.icon("info"),            IconColor = Color3.fromHex("#FF8200"), IconShape = "Circle" })
 
--- sections start closed (Main / Order / Misc)
-local function section(tab, title, iconName)
-    return tab:Section({ Title = title, Icon = icon(iconName), Box = true, BoxBorder = true, Opened = false })
-end
-
--- sections start open (Home, info that should be read)
-local function openSection(tab, title, iconName)
-    return tab:Section({ Title = title, Icon = icon(iconName), Box = true, BoxBorder = true, Opened = true })
-end
-
-local function copyLink(name, link)
-    pcall(function() setclipboard(link) end)
-    WindUI:Notify({ Title = name, Content = "Link copied to clipboard!", Icon = "check", Duration = 2 })
-end
-
--- ===== HOME TAB =====
-local AboutBox = openSection(Tabs.Home, "Ransblox Scripts", "user")
+local AboutBox = UI.openSection(Tabs.Home, "Ransblox Scripts", "user")
 AboutBox:Paragraph({
     Title = "Welcome!",
     Desc = "I make Roblox script showcases on YouTube and run a free script hub. "
         .. "New scripts drop on the channel and the website, so subscribe to catch them first.",
 })
 
-local FreeBox = openSection(Tabs.Home, "100% Free Script", "shield-check")
+local FreeBox = UI.openSection(Tabs.Home, "100% Free Script", "shield-check")
 FreeBox:Paragraph({
     Title = "This script is free",
     Desc = "No key system, no payments, no subscription. It was never sold and it never will be.",
@@ -1817,49 +1775,46 @@ FreeBox:Paragraph({
         .. "Only trust the official links below.",
 })
 
-local LinkBox = openSection(Tabs.Home, "Official Links", "link")
+local LinkBox = UI.openSection(Tabs.Home, "Official Links", "link")
 local LinkGroup = LinkBox:Group()
 LinkGroup:Button({
     Title = "YouTube", Desc = "Ransblox Scripts - subscribe for more scripts", Icon = "youtube",
     Color = "Red",
-    Callback = function() copyLink("YouTube", YT_LINK) end,
+    Callback = function() UI.copyLink("YouTube", YT_LINK) end,
 })
 LinkGroup:Button({
     Title = "Website", Desc = "ransblox.net - script hub & request page", Icon = "globe",
-    Callback = function() copyLink("Website", WEB_LINK) end,
+    Callback = function() UI.copyLink("Website", WEB_LINK) end,
 })
 
--- ===== MAIN TAB =====
-local AutoBuildBox = section(Tabs.Auto, "Auto Build", "wrench")
+local AutoBuildBox = UI.section(Tabs.Auto, "Auto Build", "wrench")
 
-local recommendedGunId = selectedGunId -- selectedGunId still == the initial recommendation here
+local recommendedGunId = AutoBuild.selectedGunId
 
 local function gunDropdownValues()
     local values = {}
-    for _, gunId in ipairs(listOwnedGunIds()) do
-        table.insert(values, gunId == recommendedGunId and (gunId .. RECOMMEND_SUFFIX) or gunId)
+    for _, gunId in ipairs(AutoBuild.listOwnedGunIds()) do
+        table.insert(values, gunId == recommendedGunId and (gunId .. AutoBuild.RECOMMEND_SUFFIX) or gunId)
     end
     return values
 end
 
--- plain substring strip (RECOMMEND_SUFFIX has parens, which are Lua pattern
--- magic chars, so gsub/match would need escaping -- plain sub is simpler)
 local function stripRecommendSuffix(s)
-    if s:sub(-#RECOMMEND_SUFFIX) == RECOMMEND_SUFFIX then
-        return s:sub(1, -#RECOMMEND_SUFFIX - 1)
+    if s:sub(-#AutoBuild.RECOMMEND_SUFFIX) == AutoBuild.RECOMMEND_SUFFIX then
+        return s:sub(1, -#AutoBuild.RECOMMEND_SUFFIX - 1)
     end
     return s
 end
 
 AutoBuildBox:Dropdown({
     Title = "Target Gun",
-    Flag = "AutoBuildTargetGun", -- auto-saved by config, reloaded next join
+    Flag = "AutoBuildTargetGun",
     Desc = "Gun to build.",
     Values = gunDropdownValues(),
-    Value = recommendedGunId and (recommendedGunId .. RECOMMEND_SUFFIX) or nil,
+    Value = recommendedGunId and (recommendedGunId .. AutoBuild.RECOMMEND_SUFFIX) or nil,
     Callback = function(v)
-        selectedGunId = stripRecommendSuffix(pickValue(v))
-        skippedGuns = {} -- picking a new target clears any previous skip
+        AutoBuild.selectedGunId = stripRecommendSuffix(UI.pickValue(v))
+        AutoBuild.skippedGuns = {}
     end,
 })
 
@@ -1868,32 +1823,29 @@ AutoBuildBox:Toggle({
     Desc = "Builds the gun selected above.",
     Value = false,
     Callback = function(v)
-        autoBuildEnabled = v
-        updateStatus(v and "Queued" or "Stopped")
+        AutoBuild.enabled = v
+        AutoBuild.updateStatus(v and "Queued" or "Stopped")
     end,
 })
 
--- ===== AUTO PAINT =====
-local AutoPaintBox = section(Tabs.Auto, "Auto Paint", "palette")
+local AutoPaintBox = UI.section(Tabs.Auto, "Auto Paint", "palette")
 
 local EMPTY_LABEL = "No skin found"
-local LOCK_ICON = icon("lock", "lock-keyhole")
+local LOCK_ICON = UI.icon("lock", "lock-keyhole")
 local skinLabels, defaultLabel = {}, nil
-local okSkins, skinErr = pcall(function() skinLabels, defaultLabel = buildSkinOptions(LOCK_ICON) end)
+local okSkins, skinErr = pcall(function() skinLabels, defaultLabel = AutoPaint.buildSkinOptions(LOCK_ICON) end)
 local shownLabels = #skinLabels > 0 and skinLabels or { EMPTY_LABEL }
 restoreIdentity()
 
--- dibungkus pcall: kalau dropdown gagal dibuat, Toggle tetap kebentuk dan
--- error aslinya di-toast + masuk clipboard (lihat bawah)
 local okDD, PaintSkinDropdown = pcall(function()
     return AutoPaintBox:Dropdown({
         Title = "Target Skin",
         Flag = "AutoPaintTargetSkin",
         Desc = "Skins with a lock icon are locked.",
         Values = shownLabels,
-        Value = defaultLabel or pickValue(shownLabels[1]), -- selalu ada default, sama kayak dropdown Target Gun
+        Value = defaultLabel or UI.pickValue(shownLabels[1]),
         Callback = function(v)
-            applySkinLabel(pickValue(v))
+            AutoPaint.applySkinLabel(UI.pickValue(v))
         end,
     })
 end)
@@ -1903,19 +1855,18 @@ if not okDD then
     warn("[AutoPaint] Target Skin dropdown failed: " .. ddErr)
     PaintSkinDropdown = nil
 end
-if defaultLabel and not selectedSkinId then applySkinLabel(defaultLabel) end
+if defaultLabel and not AutoPaint.selectedSkinId then AutoPaint.applySkinLabel(defaultLabel) end
 
 AutoPaintBox:Toggle({
     Title = "Auto Paint",
     Desc = "Paints unpainted guns with the selected skin.",
     Value = false,
     Callback = function(v)
-        autoPaintEnabled = v
-        updatePaintStatus(v and "Queued" or "Stopped")
+        AutoPaint.enabled = v
+        AutoPaint.updateStatus(v and "Queued" or "Stopped")
     end,
 })
 
--- kalau scan skin / dropdown gagal: toast + errornya auto-copy ke clipboard
 local paintInitErr = (not okSkins and ("Skin scan: " .. tostring(skinErr)))
     or (ddErr and ("Dropdown: " .. ddErr))
     or nil
@@ -1924,17 +1875,16 @@ if paintInitErr then
     pcall(setclipboard, "[AutoPaint] " .. paintInitErr)
 end
 
--- ===== AUTO ATTACHMENT =====
-local AutoAttachBox = section(Tabs.Auto, "Auto Attachment", "wrench")
+local AutoAttachBox = UI.section(Tabs.Auto, "Auto Attachment", "wrench")
 
 AutoAttachBox:Dropdown({
     Title = "Minimum Rarity",
-    Flag = "AutoAttachMinRarity", -- auto-saved by config, reloaded next join
+    Flag = "AutoAttachMinRarity",
     Desc = "Lowest rarity to use.",
-    Values = RARITY_ORDER,
-    Value = selectedMinRarity,
+    Values = AutoAttach.RARITY_ORDER,
+    Value = AutoAttach.selectedMinRarity,
     Callback = function(v)
-        selectedMinRarity = pickValue(v)
+        AutoAttach.selectedMinRarity = UI.pickValue(v)
     end,
 })
 
@@ -1943,13 +1893,12 @@ AutoAttachBox:Toggle({
     Desc = "Fits attachments onto your guns.",
     Value = false,
     Callback = function(v)
-        autoAttachEnabled = v
-        updateAttachStatus(v and "Queued" or "Stopped")
+        AutoAttach.enabled = v
+        AutoAttach.updateStatus(v and "Queued" or "Stopped")
     end,
 })
 
--- ===== AUTO ROLL =====
-local AutoRollBox = section(Tabs.Auto, "Auto Roll Attachment", "sparkles")
+local AutoRollBox = UI.section(Tabs.Auto, "Auto Roll Attachment", "sparkles")
 
 AutoRollBox:Paragraph({
     Title = "Heads up",
@@ -1961,39 +1910,80 @@ AutoRollBox:Toggle({
     Desc = "Rolls the attachment case repeatedly.",
     Value = false,
     Callback = function(v)
-        autoRollEnabled = v
-        if v then nextRollAt = 0 end -- biar langsung roll sekali, bukan nunggu cooldown lama
-        updateRollStatus(v and "Queued" or "Stopped")
+        AutoRoll.enabled = v
+        if v then AutoRoll.nextRollAt = 0 end
+        AutoRoll.updateStatus(v and "Queued" or "Stopped")
     end,
 })
 
--- ===== AUTO DISPLAY =====
-local AutoDisplayBox = section(Tabs.Auto, "Auto Display", "layout-grid")
+local AutoDisplayBox = UI.section(Tabs.Auto, "Auto Display", "layout-grid")
 
 AutoDisplayBox:Toggle({
     Title = "Auto Display",
     Desc = "Displays owned guns on your empty display stands.",
     Value = false,
     Callback = function(v)
-        autoDisplayEnabled = v
-        if v then nextDisplayAt = 0 end -- biar langsung coba sekali, bukan nunggu interval lama
-        updateDisplayStatus(v and "Queued" or "Stopped")
+        AutoDisplay.enabled = v
+        if v then AutoDisplay.nextDisplayAt = 0 end
+        AutoDisplay.updateStatus(v and "Queued" or "Stopped")
     end,
 })
 
--- ===== AUTO COLLECT TILL =====
-local AutoCollectTillBox = section(Tabs.Auto, "Auto Collect Till", "coins")
+local AutoOrderBox = UI.section(Tabs.Auto, "Auto Complete Order", "package")
+
+AutoOrderBox:Toggle({
+    Title = "Auto Accept Call",
+    Desc = "Answers incoming order calls and accepts the deal.",
+    Value = false,
+    Callback = function(v)
+        AutoOrder.acceptCallEnabled = v
+        AutoOrder.updateAcceptCallStatus(v and "Queued" or "Stopped")
+        if v then AutoOrder.checkCallStateNow() end
+    end,
+})
+
+AutoOrderBox:Toggle({
+    Title = "Auto Fulfill",
+    Desc = "Builds, paints, and delivers the order to the crate.",
+    Value = false,
+    Callback = function(v)
+        AutoOrder.fulfillEnabled = v
+        AutoOrder.updateFulfillStatus(v and "Queued" or "Stopped")
+    end,
+})
+
+AutoOrderBox:Toggle({
+    Title = "Auto Seal Crate",
+    Desc = "Teleports, fires the crate prompt once, invokes, then leaves the crate UI.",
+    Value = false,
+    Callback = function(v)
+        AutoOrder.sealEnabled = v
+        AutoOrder.updateSealStatus(v and "Queued" or "Stopped")
+    end,
+})
+
+AutoOrderBox:Toggle({
+    Title = "Auto Collect Payment",
+    Desc = "Collects cash once the order is paid.",
+    Value = false,
+    Callback = function(v)
+        AutoOrder.collectPaymentEnabled = v
+        AutoOrder.updateCollectPaymentStatus(v and "Queued" or "Stopped")
+    end,
+})
+
+local AutoCollectTillBox = UI.section(Tabs.Auto, "Auto Collect Till", "coins")
 
 AutoCollectTillBox:Paragraph({
     Title = "Heads up",
-    Desc = "Collects at " .. money(COLLECT_CASH_THRESHOLD) .. "+, every " .. COLLECT_RETRY_INTERVAL .. "s. Skips while bench is busy (Build/Fulfill).",
+    Desc = "Collects at " .. money(AutoCollectTill.COLLECT_CASH_THRESHOLD) .. "+, every " .. AutoCollectTill.COLLECT_RETRY_INTERVAL .. "s. Skips while bench is busy (Build/Fulfill).",
 })
 
 local AutoCollectTillStatusP = AutoCollectTillBox:Paragraph({
     Title = "Status",
-    Desc = autoCollectTillStatus,
+    Desc = AutoCollectTill.status,
 })
-setAutoCollectTillStatus = function(text)
+AutoCollectTill.setStatus = function(text)
     pcall(function() AutoCollectTillStatusP:SetDesc(text) end)
 end
 
@@ -2002,96 +1992,176 @@ AutoCollectTillBox:Toggle({
     Desc = "Collects cash at the till.",
     Value = false,
     Callback = function(v)
-        autoCollectTillEnabled = v
-        if v then nextCollectAt = 0 end -- biar langsung dicek sekali, bukan nunggu interval lama
-        updateCollectTillStatus(v and "Queued" or "Stopped")
+        AutoCollectTill.enabled = v
+        if v then AutoCollectTill.nextCollectAt = 0 end
+        AutoCollectTill.updateStatus(v and "Queued" or "Stopped")
     end,
 })
 
--- ===== ORDER TAB (4 toggle terpisah, bukan satu "Auto Order") =====
-local AutoAcceptCallBox = section(Tabs.Order, "Auto Accept Call", "phone")
-
-local AutoAcceptCallStatusP = AutoAcceptCallBox:Paragraph({
-    Title = "Status",
-    Desc = autoAcceptCallStatus,
-})
-setAutoAcceptCallStatus = function(text)
-    pcall(function() AutoAcceptCallStatusP:SetDesc(text) end)
+local AutoToolUpgradeBox = UI.section(Tabs.Upgrades, "Auto Tool Upgrades", "wrench")
+local AutoToolUpgradeStatusP = AutoToolUpgradeBox:Paragraph({ Title = "Status", Desc = AutoUpgrade.toolStatus })
+AutoUpgrade.setToolStatus = function(text)
+    pcall(function() AutoToolUpgradeStatusP:SetDesc(text) end)
 end
 
-AutoAcceptCallBox:Toggle({
-    Title = "Auto Accept Call",
-    Desc = "Auto-answers incoming order calls and accepts the deal.",
-    Value = false,
-    Callback = function(v)
-        autoAcceptCallEnabled = v
-        updateAcceptCallStatus(v and "Queued" or "Stopped")
-        if v then checkCallStateNow() end -- cek state telpon SEKARANG kalau pas toggle nyala lagi ringing, jangan nunggu signal berikutnya
+local toolCategoryNames, toolNameToId = {}, {}
+if okUpgradeDeps then
+    for _, tool in ipairs(AutoUpgrade.ToolUpgradesCfg.List) do
+        local label = tool.Name or tool.Id
+        table.insert(toolCategoryNames, label)
+        toolNameToId[label] = tool.Id
+    end
+end
+
+AutoToolUpgradeBox:Dropdown({
+    Title = "Tools to Upgrade",
+    Flag = "AutoToolCategories",
+    Desc = "Uncheck a tool to exclude it from Auto Tool Upgrades.",
+    Values = toolCategoryNames,
+    Value = toolCategoryNames,
+    Multi = true,
+    Callback = function(selected)
+        local selectedSet = {}
+        for _, label in ipairs(selected) do
+            local id = toolNameToId[UI.pickValue(label)]
+            if id then selectedSet[id] = true end
+        end
+        local newExcluded = {}
+        for _, tool in ipairs(AutoUpgrade.ToolUpgradesCfg.List) do
+            if not selectedSet[tool.Id] then
+                newExcluded[tool.Id] = true
+            end
+        end
+        AutoUpgrade.toolExcluded = newExcluded
     end,
 })
 
-local AutoFulfillBox = section(Tabs.Order, "Auto Fulfill", "hammer")
-
-local AutoFulfillStatusP = AutoFulfillBox:Paragraph({
-    Title = "Status",
-    Desc = autoFulfillStatus,
-})
-setAutoFulfillStatus = function(text)
-    pcall(function() AutoFulfillStatusP:SetDesc(text) end)
-end
-
-AutoFulfillBox:Toggle({
-    Title = "Auto Fulfill",
-    Desc = "Builds+paints the requested gun and delivers it to the crate.",
+AutoToolUpgradeBox:Toggle({
+    Title = "Auto Tool Upgrades",
+    Desc = "Upgrades selected tools one level at a time, skipping ones you can't afford yet.",
     Value = false,
     Callback = function(v)
-        autoFulfillEnabled = v
-        updateFulfillStatus(v and "Queued" or "Stopped")
+        if v and not okUpgradeDeps then
+            WindUI:Notify({ Title = "Auto Tool Upgrades", Content = "Not available in this game", Icon = "x", Duration = 3 })
+            return
+        end
+        AutoUpgrade.toolEnabled = v
+        if v then AutoUpgrade.toolNextRetryAt = 0 end
+        AutoUpgrade.updateToolStatus(v and "Queued" or "Stopped")
     end,
 })
 
-local AutoSealBox = section(Tabs.Order, "Auto Seal Crate", "package")
-
-local AutoSealStatusP = AutoSealBox:Paragraph({
-    Title = "Status",
-    Desc = autoSealStatus,
-})
-setAutoSealStatus = function(text)
-    pcall(function() AutoSealStatusP:SetDesc(text) end)
+local AutoShopUpgradeBox = UI.section(Tabs.Upgrades, "Auto Store Upgrades", "store")
+local AutoShopUpgradeStatusP = AutoShopUpgradeBox:Paragraph({ Title = "Status", Desc = AutoUpgrade.shopStatus })
+AutoUpgrade.setShopStatus = function(text)
+    pcall(function() AutoShopUpgradeStatusP:SetDesc(text) end)
 end
 
-AutoSealBox:Toggle({
-    Title = "Auto Seal Crate",
-    Desc = "Handles the sealing/delivery/shipped minigame phases.",
-    Value = false,
-    Callback = function(v)
-        autoSealEnabled = v
-        updateSealStatus(v and "Queued" or "Stopped")
+-- Dropdown multi-select, gaya sama kayak Target Gun di Auto Build.
+-- Field "Multi = true" dikonfirmasi valid di WindUI docs (Footagesus/WindUI).
+-- Default: semua category ke-select (behavior lama tetep sama).
+local shopCategoryNames, shopNameToId = {}, {}
+if okUpgradeDeps then
+    for _, upgrade in ipairs(AutoUpgrade.ShopUpgradesCfg.List) do
+        local label = upgrade.Name or upgrade.Id
+        table.insert(shopCategoryNames, label)
+        shopNameToId[label] = upgrade.Id
+    end
+end
+
+AutoShopUpgradeBox:Dropdown({
+    Title = "Categories to Upgrade",
+    Flag = "AutoShopCategories",
+    Desc = "Uncheck a category to exclude it from Auto Store Upgrades.",
+    Values = shopCategoryNames,
+    Value = shopCategoryNames, -- semua ke-select by default
+    Multi = true,
+    Callback = function(selected)
+        local selectedSet = {}
+        for _, label in ipairs(selected) do
+            local id = shopNameToId[UI.pickValue(label)]
+            if id then selectedSet[id] = true end
+        end
+        local newExcluded = {}
+        for _, upgrade in ipairs(AutoUpgrade.ShopUpgradesCfg.List) do
+            if not selectedSet[upgrade.Id] then
+                newExcluded[upgrade.Id] = true
+            end
+        end
+        AutoUpgrade.shopExcluded = newExcluded
     end,
 })
 
-local AutoCollectPaymentBox = section(Tabs.Order, "Auto Collect Payment", "coins")
-
-local AutoCollectPaymentStatusP = AutoCollectPaymentBox:Paragraph({
-    Title = "Status",
-    Desc = autoCollectPaymentStatus,
-})
-setAutoCollectPaymentStatus = function(text)
-    pcall(function() AutoCollectPaymentStatusP:SetDesc(text) end)
-end
-
-AutoCollectPaymentBox:Toggle({
-    Title = "Auto Collect Payment",
-    Desc = "Collects payment once the order is paid.",
+AutoShopUpgradeBox:Toggle({
+    Title = "Auto Store Upgrades",
+    Desc = "Upgrades selected store categories one level at a time, skipping ones you can't afford yet.",
     Value = false,
     Callback = function(v)
-        autoCollectPaymentEnabled = v
-        updateCollectPaymentStatus(v and "Queued" or "Stopped")
+        if v and not okUpgradeDeps then
+            WindUI:Notify({ Title = "Auto Store Upgrades", Content = "Not available in this game", Icon = "x", Duration = 3 })
+            return
+        end
+        AutoUpgrade.shopEnabled = v
+        if v then AutoUpgrade.shopNextRetryAt = 0 end
+        AutoUpgrade.updateShopStatus(v and "Queued" or "Stopped")
+    end,
+})
+
+local AutoStaffTrainingBox = UI.section(Tabs.Upgrades, "Auto Staff Training", "users")
+local AutoStaffTrainingStatusP = AutoStaffTrainingBox:Paragraph({ Title = "Status", Desc = AutoUpgrade.staffStatus })
+AutoUpgrade.setStaffStatus = function(text)
+    pcall(function() AutoStaffTrainingStatusP:SetDesc(text) end)
+end
+
+local staffCategoryNames, staffNameToId = {}, {}
+if okUpgradeDeps then
+    for _, staff in ipairs(AutoUpgrade.StaffTrainingCfg.List) do
+        local label = staff.Name or staff.Id
+        table.insert(staffCategoryNames, label)
+        staffNameToId[label] = staff.Id
+    end
+end
+
+AutoStaffTrainingBox:Dropdown({
+    Title = "Staff to Train",
+    Flag = "AutoStaffCategories",
+    Desc = "Uncheck a staff member to exclude them from Auto Staff Training.",
+    Values = staffCategoryNames,
+    Value = staffCategoryNames,
+    Multi = true,
+    Callback = function(selected)
+        local selectedSet = {}
+        for _, label in ipairs(selected) do
+            local id = staffNameToId[UI.pickValue(label)]
+            if id then selectedSet[id] = true end
+        end
+        local newExcluded = {}
+        for _, staff in ipairs(AutoUpgrade.StaffTrainingCfg.List) do
+            if not selectedSet[staff.Id] then
+                newExcluded[staff.Id] = true
+            end
+        end
+        AutoUpgrade.staffExcluded = newExcluded
+    end,
+})
+
+AutoStaffTrainingBox:Toggle({
+    Title = "Auto Staff Training",
+    Desc = "Trains selected staff's skills one level at a time, skipping ones you can't afford yet.",
+    Value = false,
+    Callback = function(v)
+        if v and not okUpgradeDeps then
+            WindUI:Notify({ Title = "Auto Staff Training", Content = "Not available in this game", Icon = "x", Duration = 3 })
+            return
+        end
+        AutoUpgrade.staffEnabled = v
+        if v then AutoUpgrade.staffNextRetryAt = 0 end
+        AutoUpgrade.updateStaffStatus(v and "Queued" or "Stopped")
     end,
 })
 
 -- ===== MISC TAB =====
-local UIBox = section(Tabs.Misc, "Interface", "palette")
+local UIBox = UI.section(Tabs.Misc, "Interface", "palette")
 
 UIBox:Toggle({
     Title = "Glass Mode", Desc = "Makes the window slightly transparent",
@@ -2113,8 +2183,7 @@ UIBox:Keybind({
     end,
 })
 
--- ===== CONFIG SAVE/LOAD =====
-local ConfigBox = section(Tabs.Misc, "Config", "save")
+local ConfigBox = UI.section(Tabs.Misc, "Config", "save")
 local ConfigStatusP = ConfigBox:Paragraph({
     Title = "Auto-save",
     Desc = "Dropdowns with a Flag are saved automatically whenever you change them, and loaded back next time you join.",
@@ -2149,36 +2218,34 @@ ConfigGroup:Button({
     end,
 })
 
--- ===== UNLOAD =====
--- FIX: sebelumnya cuma reset autoOrderEnabled (gak pernah ada) -- sekarang
--- reset ke-4 toggle order yang beneran ada
 local function unload()
     if _G.MYGUNSTORE_Unloaded == Window then return end
     _G.MYGUNSTORE_Unloaded = Window
-    alive = false -- ini yang nyetop runMasterCycle (while alive do ... end)
-    autoBuildEnabled = false
-    autoPaintEnabled = false
-    autoAttachEnabled = false
-    autoRollEnabled = false
-    autoDisplayEnabled = false
-    autoAcceptCallEnabled = false
-    autoFulfillEnabled = false
-    autoSealEnabled = false
-    autoCollectPaymentEnabled = false
-    autoCollectTillEnabled = false
-    pcall(function() if callConn then callConn:Disconnect() end end) -- Auto Accept Call connection, numpuk tiap re-execute kalau kelupaan
+    alive = false
+    AutoBuild.enabled = false
+    AutoPaint.enabled = false
+    AutoAttach.enabled = false
+    AutoRoll.enabled = false
+    AutoDisplay.enabled = false
+    AutoOrder.acceptCallEnabled = false
+    AutoOrder.fulfillEnabled = false
+    AutoOrder.sealEnabled = false
+    AutoOrder.collectPaymentEnabled = false
+    AutoCollectTill.enabled = false
+    AutoUpgrade.toolEnabled = false
+    AutoUpgrade.shopEnabled = false
+    AutoUpgrade.staffEnabled = false
+    pcall(function() if AutoOrder.callConn then AutoOrder.callConn:Disconnect() end end)
     pcall(function() Window:Destroy() end)
     _G.MYGUNSTORE_Unload = nil
 end
 _G.MYGUNSTORE_Unload = unload
 
--- for a future feature: lets it read which gun the user picked in the
--- "Target Gun" dropdown, without needing its own UI to ask again
 _G.MyGunStore_GetTargetGun = function()
-    return selectedGunId
+    return AutoBuild.selectedGunId
 end
 
-local DangerBox = section(Tabs.Misc, "Script", "power")
+local DangerBox = UI.section(Tabs.Misc, "Script", "power")
 DangerBox:Button({
     Title = "Unload Script", Desc = "Removes the GUI and stops everything", Icon = "x",
     Callback = unload,
@@ -2186,7 +2253,6 @@ DangerBox:Button({
 
 Tabs.Misc:Paragraph({ Title = HUB_NAME, Desc = "Made by Ransblox Scripts - " .. VERSION })
 
--- auto-save: register the Flag'd dropdowns + autoload last saved values
 if Window.Folder and Window.ConfigManager then
     Window.ConfigManager:CreateConfig("default", true)
 end
