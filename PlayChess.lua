@@ -42,7 +42,6 @@ end
 bind(Players.LocalPlayer.OnTeleport, function()
 	pcall(queueSelf)
 end)
-pcall(queueSelf) -- arm it right away
 
 -- =====================================================================
 -- GAME (PLAY CHESS!)
