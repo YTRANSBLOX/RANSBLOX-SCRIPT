@@ -7,8 +7,6 @@ local SCRIPT_URL = "https://raw.githubusercontent.com/YTRANSBLOX/RANSBLOX-SCRIPT
 -- Re-execute safety: unload the previous instance first
 if _G.PLAYCHESS_Unload then pcall(_G.PLAYCHESS_Unload) end
 
-pcall(function() setclipboard(YT_LINK) end)
-
 -- AUTO EXECUTE: tulis loadstring ke folder Autoexecute Delta biar
 -- otomatis jalan lagi tiap kali Roblox dibuka, tanpa perlu run manual.
 -- Always armed, no toggle (sama kayak keputusan di RoChess).
@@ -520,7 +518,7 @@ local EngineBox = section(Tabs.Auto, "Engine", "cpu")
 EngineBox:Dropdown({
 	Title = "Engine",
 	Flag = "ChessEngine",
-	Desc = "Choose which engine finds the best move.",
+	Desc = "Pick the engine.",
 	Values = { "Local Engine", "Stockfish Online" },
 	Value = "Local Engine",
 	Callback = function(v)
@@ -532,7 +530,7 @@ EngineBox:Dropdown({
 
 EngineBox:Slider({
 	Title = "Analysis Time / Depth",
-	Desc = "Local Engine: thinking time per move. Other engines: used as depth.",
+	Desc = "Higher = stronger moves, slower.",
 	Step = 0.1,
 	Value = { Min = 0.2, Max = 2.0, Default = 0.6 },
 	Callback = function(v)
