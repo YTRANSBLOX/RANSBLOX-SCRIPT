@@ -2,11 +2,29 @@ local HUB_NAME = "Play Chess!"
 local VERSION  = "v1.0"
 local YT_LINK  = "https://www.youtube.com/@RansbloxScript"
 local WEB_LINK = "https://ransblox.net"
+local SCRIPT_URL = "https://raw.githubusercontent.com/YTRANSBLOX/RANSBLOX-SCRIPT/refs/heads/main/PlayChess.lua"
 
 -- Re-execute safety: unload the previous instance first
 if _G.PLAYCHESS_Unload then pcall(_G.PLAYCHESS_Unload) end
 
 pcall(function() setclipboard(YT_LINK) end)
+
+-- AUTO EXECUTE: tulis loadstring ke folder Autoexecute Delta biar
+-- otomatis jalan lagi tiap kali Roblox dibuka, tanpa perlu run manual.
+-- Always armed, no toggle (sama kayak keputusan di RoChess).
+pcall(function()
+	if isfolder and makefolder and writefile and isfile then
+		local folder = "Autoexecute"
+		if not isfolder(folder) then
+			makefolder(folder)
+		end
+		local path = folder .. "/PlayChess_autoexec.lua"
+		local content = 'loadstring(game:HttpGet("' .. SCRIPT_URL .. '"))()'
+		if not isfile(path) or readfile(path) ~= content then
+			writefile(path, content)
+		end
+	end
+end)
 
 local ok, WindUI = pcall(function()
 	return loadstring(game:HttpGet("https://raw.githubusercontent.com/YTRANSBLOX/RANSBLOX-SCRIPT/refs/heads/main/maingui.lua"))()
