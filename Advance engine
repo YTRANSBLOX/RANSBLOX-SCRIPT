@@ -1,0 +1,1427 @@
+local HUB_NAME = "AES"
+local VERSION  = "v1.1"
+local YT_LINK  = "https://www.youtube.com/@RansbloxScript"
+local WEB_LINK = "https://ransblox.net"
+
+-- Re-execute safety: unload the previous instance first
+if _G.AES_Unload then pcall(_G.AES_Unload) end
+
+pcall(function() setclipboard(YT_LINK) end)
+
+local ok, WindUI = pcall(function()
+    return loadstring(game:HttpGet("https://raw.githubusercontent.com/YTRANSBLOX/RANSBLOX-SCRIPT/refs/heads/main/maingui.lua"))()
+end)
+if not ok or not WindUI then return end
+
+local Connections = {}
+local function bind(signal, fn)
+    local c = signal:Connect(fn)
+    table.insert(Connections, c)
+    return c
+end
+
+-- =====================================================================
+-- GAME (Advanced Engine Simulator / "JDM DYNO LAB")
+-- =====================================================================
+local alive = true
+
+local Players = game:GetService("Players")
+local ReplicatedStorage = game:GetService("ReplicatedStorage")
+local UserInputService = game:GetService("UserInputService")
+
+local LocalPlayer = Players.LocalPlayer
+local PlayerGui = LocalPlayer:WaitForChild("PlayerGui")
+local Remotes = ReplicatedStorage:WaitForChild("AES"):WaitForChild("Remotes")
+
+local okConfig, Config = pcall(function()
+    return require(ReplicatedStorage.AES.Config)
+end)
+if not okConfig then
+    WindUI:Notify({
+        Title = HUB_NAME,
+        Content = "Gagal require AES.Config: " .. tostring(Config),
+        Icon = "x",
+        Duration = 5,
+    })
+    return
+end
+
+local okSim, Sim = pcall(function()
+    return require(ReplicatedStorage.AES.Sim)
+end)
+if not okSim then
+    WindUI:Notify({
+        Title = HUB_NAME,
+        Content = "Gagal require AES.Sim: " .. tostring(Sim),
+        Icon = "x",
+        Duration = 5,
+    })
+end
+
+-- ===== HARD SAFETY CAPS (never exceeded no matter what the sliders say) =====
+local HARD_BOOST_MARGIN_MAX   = 1.00
+local HARD_TIMING_MARGIN_MIN  = 0.10
+local HARD_REV_MARGIN_MIN     = 0
+local HARD_ECU_BOOST_MIN      = 0.40
+local HARD_ECU_BOOST_MAX_SAFE = 1.10
+local HARD_ECU_TIMING_MIN     = 0.00
+local HARD_ECU_TIMING_MAX_SAFE= 1.80
+
+-- ===== PRESETS =====
+local BASE_PRESETS = {
+    Safe = {
+        timingAbs   = 0.0,
+        afrAbs      = 12.2,
+        revLimitAbs = 9950,
+        launchAbs   = 5200,
+    },
+    Risky = { timingMargin = 0.10, afr = 13.2, revMargin = 10, boostMargin = 1.00 },
+}
+
+local ECU_PRESETS = {
+    Safe  = { boost = { 0.70, 0.85, 0.90 }, timing = { 1.0, 1.2, 0.8 } },
+    Risky = { boost = { 0.95, 1.05, 1.10 }, timing = { 1.6, 1.8, 1.4 } },
+}
+
+local DEFAULT_PRESET = "Safe"
+
+-- ===== SHARED: ambil profile + derived =====
+local function getProfile()
+    local okP, profile = pcall(function()
+        return Remotes.GetProfile:InvokeServer()
+    end)
+    if not okP or not profile then
+        warn("[AutoTune] GetProfile gagal: " .. tostring(profile))
+        return nil
+    end
+    return profile
+end
+
+local function getEngineData()
+    local profile = getProfile()
+    if not profile then return nil end
+    local engineId = profile.equipped
+    local engineCfg = Config.ById[engineId]
+    if not engineCfg then
+        warn("[AutoTune] engine config gak ketemu buat id: " .. tostring(engineId))
+        return nil
+    end
+    local build = Config.NormalizeBuild(engineCfg, profile.builds and profile.builds[engineId])
+    local derived = Config.Derive(engineCfg, build)
+    return { engineId = engineId, engineCfg = engineCfg, build = build, derived = derived }
+end
+
+local AutoTune = {}
+
+local function computeBaseFraction(mode, manualPct, data)
+    local fraction = {}
+
+    if mode == "Manual" then
+        manualPct = manualPct or {}
+        fraction.timing    = math.clamp((manualPct.timing or 50) / 100, 0, 1)
+        fraction.afr       = math.clamp((manualPct.afr or 50) / 100, 0, 1)
+        fraction.revLimit  = math.clamp((manualPct.revLimit or 50) / 100, 0, 1)
+        fraction.launchRPM = math.clamp((manualPct.launchRPM or 50) / 100, 0, 1)
+        fraction.boost     = math.clamp((manualPct.boost or 50) / 100, 0, 1)
+        return fraction, nil
+    end
+
+    if not data then return nil end
+    local engineCfg, derived = data.engineCfg, data.derived
+
+    local afrMin, afrMax = Config.AfrRange(engineCfg)
+    local timingWarn = derived.diesel and 3 or 2
+    local launchMin = Config.LaunchMin(engineCfg)
+    local launchMax = Config.LaunchMax(engineCfg, derived)
+    local revMax    = derived.mechLimit + 250
+    local revMin    = Config.RevMin(engineCfg, derived)
+
+    local preset = BASE_PRESETS[mode] or BASE_PRESETS.Safe
+
+    if preset.timingAbs ~= nil then
+        fraction.timing    = math.clamp((preset.timingAbs - (-4)) / (6 - (-4)), 0, 1)
+        fraction.afr       = math.clamp((preset.afrAbs - afrMin) / (afrMax - afrMin), 0, 1)
+        fraction.revLimit  = math.clamp((preset.revLimitAbs - revMin) / (revMax - revMin), 0, 1)
+        fraction.launchRPM = math.clamp((preset.launchAbs - launchMin) / (launchMax - launchMin), 0, 1)
+
+        if derived.hasTurbo then
+            local boostMax = math.max(0.05, derived.boostCap)
+            fraction.boost = math.clamp((preset.boostAbs or derived.boostTol) / boostMax, 0, 1)
+        end
+
+        return fraction, derived
+    end
+
+    local timingMargin = math.clamp(preset.timingMargin, HARD_TIMING_MARGIN_MIN, 2.0)
+    local revMargin    = math.clamp(preset.revMargin, HARD_REV_MARGIN_MIN, 300)
+    local boostMargin  = math.clamp(preset.boostMargin, 0.5, HARD_BOOST_MARGIN_MAX)
+    local afrTarget    = math.clamp(preset.afr, 11.8, 14.0)
+
+    local timingVal   = timingWarn - timingMargin
+    fraction.timing   = math.clamp((timingVal - (-4)) / (6 - (-4)), 0, 1)
+
+    local afrVal      = math.clamp(afrTarget, afrMin, afrMax)
+    fraction.afr      = math.clamp((afrVal - afrMin) / (afrMax - afrMin), 0, 1)
+
+    local revVal      = math.max(0, derived.mechLimit - revMargin)
+    fraction.revLimit = math.clamp((revVal - revMin) / (revMax - revMin), 0, 1)
+
+    local launchDefault = math.floor((engineCfg.peakRPM * 0.62) / 100) * 100
+    launchDefault = math.clamp(launchDefault, launchMin, launchMax)
+    fraction.launchRPM  = math.clamp((launchDefault - launchMin) / (launchMax - launchMin), 0, 1)
+
+    if derived.hasTurbo then
+        local boostMax = math.max(0.05, derived.boostCap)
+        local boostVal = derived.boostTol * boostMargin
+        if derived.boostCap then boostVal = math.min(boostVal, derived.boostCap) end
+        fraction.boost = math.clamp(boostVal / boostMax, 0, 1)
+    end
+
+    return fraction, derived
+end
+AutoTune.computeBaseFraction = computeBaseFraction
+
+function AutoTune.previewBasePct(presetName)
+    if presetName == "Manual" then return nil end
+    local data = getEngineData()
+    if not data then return nil end
+    local fraction = computeBaseFraction(presetName, nil, data)
+    if not fraction then return nil end
+    local pct = {}
+    for k, v in pairs(fraction) do pct[k] = math.floor(v * 100 + 0.5) end
+    return pct
+end
+
+function AutoTune.runBaseTune(mode, manualPct)
+    local phone = PlayerGui:FindFirstChild("AES_Phone")
+    if not phone then warn("[AutoTune] GAGAL: AES_Phone gak ketemu — buka menu TUNE dulu"); return false end
+    local canvas = phone:FindFirstChild("Canvas")
+    if not canvas then warn("[AutoTune] GAGAL: Canvas gak ketemu"); return false end
+    local sheetHost = canvas:FindFirstChild("PSheetHost")
+    if not sheetHost then warn("[AutoTune] GAGAL: PSheetHost gak ketemu"); return false end
+    local sheet = sheetHost:FindFirstChild("Sheet")
+    if not sheet then warn("[AutoTune] GAGAL: Sheet gak ketemu — buka panel TUNE -> BASE TUNE dulu di game"); return false end
+    local body = sheet:FindFirstChild("Body")
+    if not body then warn("[AutoTune] GAGAL: Body gak ketemu"); return false end
+    local tuneList = body:FindFirstChild("TuneList")
+    if not tuneList then warn("[AutoTune] GAGAL: TuneList gak ketemu — pastiin lagi di tab BASE TUNE"); return false end
+
+    local data = getEngineData()
+    if not data then return false end
+
+    local fraction, derived = computeBaseFraction(mode, manualPct, data)
+    if not fraction then return false end
+    derived = derived or data.derived
+
+    local rowRanges = {
+        timing    = true,
+        afr       = not derived.diesel,
+        revLimit  = true,
+        launchRPM = true,
+        boost     = derived.hasTurbo,
+    }
+
+    local function dragSlider(key)
+        if not rowRanges[key] then return false end
+        local frac = fraction[key]
+        if frac == nil then return false end
+
+        local row = tuneList:FindFirstChild("TuneRow_" .. key)
+        if not row then warn("[AutoTune:BaseTune] row TuneRow_" .. key .. " gak ketemu (mungkin hidden)"); return false end
+        local slider = row:FindFirstChild("Slider")
+        if not slider then warn("[AutoTune:BaseTune] Slider gak ketemu di row " .. key); return false end
+        local hit = slider:FindFirstChild("Hit")
+        if not hit then warn("[AutoTune:BaseTune] Hit button gak ketemu di slider " .. key); return false end
+
+        frac = math.clamp(frac, 0, 1)
+        local absPos = slider.AbsolutePosition
+        local absSize = slider.AbsoluteSize
+        local targetX = absPos.X + absSize.X * frac
+        local targetY = absPos.Y + absSize.Y / 2
+
+        local fakeBegin = {
+            UserInputType = Enum.UserInputType.MouseButton1,
+            UserInputState = Enum.UserInputState.Begin,
+            Position = Vector3.new(targetX, targetY, 0),
+        }
+        local okFire, errFire = pcall(function() firesignal(hit.InputBegan, fakeBegin) end)
+        if not okFire then warn("[AutoTune:BaseTune] fire InputBegan gagal buat " .. key .. ": " .. tostring(errFire)); return false end
+
+        task.wait(0.1)
+
+        local fakeEnd = {
+            UserInputType = Enum.UserInputType.MouseButton1,
+            UserInputState = Enum.UserInputState.End,
+            Position = Vector3.new(targetX, targetY, 0),
+        }
+        pcall(function() firesignal(UserInputService.InputEnded, fakeEnd) end)
+
+        print(string.format("[AutoTune:BaseTune] %s -> fraction=%.2f", key, frac))
+        return true
+    end
+
+    for _, key in ipairs({ "timing", "afr", "revLimit", "launchRPM", "boost" }) do
+        dragSlider(key)
+        task.wait(0.3)
+    end
+
+    return true
+end
+
+-- ======================================================================
+-- ECU MAP
+-- ======================================================================
+local tuneFn = nil
+local function findTuneFn()
+    if tuneFn then return tuneFn end
+    local okGc, gc = pcall(getgc, true)
+    if not okGc then return nil end
+    for _, v in ipairs(gc) do
+        if type(v) == "function" then
+            local okName, info = pcall(debug.getinfo, v)
+            if okName and info and info.name == "tune" then
+                if typeof(getupvalues) == "function" then
+                    local okUp, ups = pcall(getupvalues, v)
+                    if okUp and ups then
+                        local count = 0
+                        for _ in pairs(ups) do count += 1 end
+                        if count >= 4 then tuneFn = v; break end
+                    end
+                else
+                    tuneFn = v
+                    break
+                end
+            end
+        end
+    end
+    return tuneFn
+end
+
+local function pctFromRange(v, mn, mx) return math.clamp((v - mn) / (mx - mn) * 100, 0, 100) end
+function AutoTune.previewEcuPct(presetName)
+    if presetName == "Manual" then return nil end
+    local preset = ECU_PRESETS[presetName] or ECU_PRESETS.Safe
+    return {
+        boostLow   = math.floor(pctFromRange(preset.boost[1], HARD_ECU_BOOST_MIN, HARD_ECU_BOOST_MAX_SAFE) + 0.5),
+        boostMid   = math.floor(pctFromRange(preset.boost[2], HARD_ECU_BOOST_MIN, HARD_ECU_BOOST_MAX_SAFE) + 0.5),
+        boostHigh  = math.floor(pctFromRange(preset.boost[3], HARD_ECU_BOOST_MIN, HARD_ECU_BOOST_MAX_SAFE) + 0.5),
+        timingLow  = math.floor(pctFromRange(preset.timing[1], HARD_ECU_TIMING_MIN, HARD_ECU_TIMING_MAX_SAFE) + 0.5),
+        timingMid  = math.floor(pctFromRange(preset.timing[2], HARD_ECU_TIMING_MIN, HARD_ECU_TIMING_MAX_SAFE) + 0.5),
+        timingHigh = math.floor(pctFromRange(preset.timing[3], HARD_ECU_TIMING_MIN, HARD_ECU_TIMING_MAX_SAFE) + 0.5),
+    }
+end
+
+function AutoTune.runEcuMap(mode, manualPct)
+    local fn = findTuneFn()
+    if not fn then
+        warn("[AutoTune:EcuMap] GAGAL: fungsi tune() AES_Client gak ketemu via getgc.")
+        warn("[AutoTune:EcuMap] Pastiin executor support getgc+getupvalues, dan panel TUNING udah pernah dibuka sekali.")
+        return false
+    end
+
+    local data = getEngineData()
+    if not data then return false end
+    local derived = data.derived
+
+    if not derived.ecuMap then
+        warn("[AutoTune:EcuMap] GAGAL: ECU MAP masih LOCKED. Pasang ECU Standalone/Motorsport dulu (BUILD -> FUEL & ECU -> ECU).")
+        return false
+    end
+
+    local boostArr, timingArr
+
+    if mode == "Manual" then
+        manualPct = manualPct or {}
+        local function pctToBoost(p) return HARD_ECU_BOOST_MIN + (math.clamp((p or 50) / 100, 0, 1)) * (HARD_ECU_BOOST_MAX_SAFE - HARD_ECU_BOOST_MIN) end
+        local function pctToTiming(p) return HARD_ECU_TIMING_MIN + (math.clamp((p or 50) / 100, 0, 1)) * (HARD_ECU_TIMING_MAX_SAFE - HARD_ECU_TIMING_MIN) end
+        boostArr  = { pctToBoost(manualPct.boostLow), pctToBoost(manualPct.boostMid), pctToBoost(manualPct.boostHigh) }
+        timingArr = { pctToTiming(manualPct.timingLow), pctToTiming(manualPct.timingMid), pctToTiming(manualPct.timingHigh) }
+    else
+        local preset = ECU_PRESETS[mode] or ECU_PRESETS.Safe
+        boostArr, timingArr = {}, {}
+        for i = 1, 3 do
+            boostArr[i]  = math.clamp(preset.boost[i], HARD_ECU_BOOST_MIN, HARD_ECU_BOOST_MAX_SAFE)
+            timingArr[i] = math.clamp(preset.timing[i], HARD_ECU_TIMING_MIN, HARD_ECU_TIMING_MAX_SAFE)
+        end
+    end
+
+    local targetMapB = derived.hasTurbo and boostArr or { 1, 1, 1 }
+    local targetMapT = timingArr
+
+    local function applyMap(key, arr)
+        local okA, err = pcall(fn, key, arr)
+        if not okA then
+            warn("[AutoTune:EcuMap] gagal set " .. key .. ": " .. tostring(err))
+            return false
+        end
+        print(string.format("[AutoTune:EcuMap] %s -> {%.2f, %.2f, %.2f}", key, arr[1], arr[2], arr[3]))
+        return true
+    end
+
+    applyMap("mapB", targetMapB)
+    task.wait(0.2)
+    applyMap("mapT", targetMapT)
+
+    return true
+end
+
+_G.AES_AutoTune = AutoTune
+
+-- =====================================================================
+-- AUTO FARM — Auto Run Dyno (own loop/thread) + Auto Ride (Gas Hold +
+-- Auto Shift + Safety Protection, hooked to Sim.Step).
+-- =====================================================================
+local function getDynoUI()
+    local root = PlayerGui:FindFirstChild("AES_UI")
+    root = root and root:FindFirstChild("Root")
+    local dock = root and root:FindFirstChild("Dock")
+    if not dock then return nil end
+    return dock:FindFirstChild("StartButton"), dock:FindFirstChild("DynoButton"), dock:FindFirstChild("NOS")
+end
+
+local function clickButton(btn)
+    if not btn then return false end
+    if pcall(function() firesignal(btn.Activated) end) then return true end
+    local okD = pcall(function() firesignal(btn.MouseButton1Down) end)
+    task.wait(0.05)
+    local okU = pcall(function() firesignal(btn.MouseButton1Up) end)
+    return okD and okU
+end
+
+local function holdNitrous(nosButton, duration)
+    local fakeBegin = { UserInputType = Enum.UserInputType.MouseButton1, UserInputState = Enum.UserInputState.Begin }
+    local fakeEnd   = { UserInputType = Enum.UserInputType.MouseButton1, UserInputState = Enum.UserInputState.End }
+    if not pcall(function() firesignal(nosButton.InputBegan, fakeBegin) end) then return end
+    task.wait(duration)
+    pcall(function() firesignal(nosButton.InputEnded, fakeEnd) end)
+end
+
+local function isEngineRunning()
+    local okA, val = pcall(function() return LocalPlayer:GetAttribute("AES_run") end)
+    return okA and val == true
+end
+
+local dynoRunning = false
+local setDynoStatus = function() end
+
+local function dynoCycle()
+    local startBtn, dynoBtn, nosBtn = getDynoUI()
+    if not dynoBtn or not nosBtn then
+        setDynoStatus("Waiting for dyno UI...")
+        task.wait(1)
+        return
+    end
+
+    setDynoStatus("Pulling...")
+    if not isEngineRunning() then
+        clickButton(startBtn)
+        task.wait(1.5)
+    end
+
+    if not clickButton(dynoBtn) then
+        setDynoStatus("Dyno click failed, retrying")
+        task.wait(2)
+        return
+    end
+    task.wait(0.3)
+
+    local nitrousShot = Config.NitrousShots[3]
+    local nitrousHold = 1 / nitrousShot.burn
+    local pullMaxTime = 16
+    local liftTime = 1.6
+    local dynoCooldown = Config.DYNO_COOLDOWN or 20
+
+    task.wait(math.max(0, pullMaxTime - nitrousHold))
+    holdNitrous(nosBtn, nitrousHold)
+
+    setDynoStatus("Cooldown...")
+    task.wait(liftTime + 0.5 + dynoCooldown)
+end
+
+task.spawn(function()
+    while alive do
+        if dynoRunning then
+            local okC, err = pcall(dynoCycle)
+            if not okC then
+                setDynoStatus("Error: " .. tostring(err))
+                task.wait(2)
+            end
+        else
+            task.wait(0.5)
+        end
+    end
+end)
+
+local gasHeldRunning = false
+local overheatProtectOn = true
+local knockProtectOn = true
+
+local COOLANT_LIFT, COOLANT_SAFE = 95, 85
+local KNOCK_LIFT, KNOCK_SAFE = 0.75, 0.4
+
+local currentSim = nil
+local isOverheating = false
+local isKnocking = false
+local originalSimStep = nil
+
+local function getKnockGasCap()
+    local resist = (currentSim and currentSim.d and currentSim.d.resist) or 0
+    return math.max(0.45, 0.8 - resist * 1.5)
+end
+
+if Sim then
+    originalSimStep = hookfunction(Sim.Step, function(simSelf, dt, input)
+        currentSim = simSelf
+
+        if overheatProtectOn and simSelf.coolant then
+            if simSelf.coolant >= COOLANT_LIFT then
+                isOverheating = true
+            elseif simSelf.coolant <= COOLANT_SAFE then
+                isOverheating = false
+            end
+        else
+            isOverheating = false
+        end
+
+        if knockProtectOn and simSelf.knock then
+            if simSelf.knock >= KNOCK_LIFT then
+                isKnocking = true
+            elseif simSelf.knock <= KNOCK_SAFE then
+                isKnocking = false
+            end
+        else
+            isKnocking = false
+        end
+
+        if gasHeldRunning then
+            input = input or {}
+            if simSelf.blown or isOverheating then
+                input.gas = 0
+            elseif isKnocking then
+                input.gas = getKnockGasCap()
+            elseif (simSelf.shiftTimer or 0) > 0 then
+                input.gas = 0.15
+            else
+                input.gas = 1
+            end
+            input.brake = 0
+        end
+
+        return originalSimStep(simSelf, dt, input)
+    end)
+end
+
+local autoShiftRunning = false
+local SHIFT_UP_RATIO, SHIFT_DOWN_RATIO, SHIFT_COOLDOWN = 0.90, 0.40, 0.2
+local shiftManualForced = false
+local lastShiftClock = 0
+
+local function autoShiftStep()
+    local sim = currentSim
+    if not sim then return end
+
+    if not shiftManualForced and sim.auto then
+        sim.auto = false
+        shiftManualForced = true
+    end
+
+    if (sim.shiftTimer or 0) > 0 then return end
+    if os.clock() - lastShiftClock <= SHIFT_COOLDOWN then return end
+
+    local rpm = sim.rpm or 0
+    local gear = sim.gear or 0
+    local numGears = sim:NumGears()
+    local revLimit = (sim.tune and sim.tune.revLimit) or sim.d.mechLimit or 7000
+
+    if gear == 0 and sim.running then
+        sim:Shift(1); lastShiftClock = os.clock()
+    elseif gear > 0 and gear < numGears and rpm > revLimit * SHIFT_UP_RATIO then
+        sim:Shift(1); lastShiftClock = os.clock()
+    elseif gear > 1 and rpm < revLimit * SHIFT_DOWN_RATIO then
+        sim:Shift(-1); lastShiftClock = os.clock()
+    end
+end
+
+task.spawn(function()
+    while alive do
+        if autoShiftRunning then
+            pcall(autoShiftStep)
+        end
+        task.wait(0.05)
+    end
+end)
+
+-- =====================================================================
+-- BACKGROUND LOOPS (no Apply button — toggle on, it keeps re-applying)
+-- =====================================================================
+local LOOP_EVERY = 5
+
+local baseRunning, baseBusy = false, false
+local baseState = { preset = DEFAULT_PRESET, timing = 50, afr = 50, revLimit = 50, launchRPM = 50, boost = 50 }
+local setBaseStatus = function() end
+
+task.spawn(function()
+    while alive do
+        task.wait(LOOP_EVERY)
+        if baseRunning and not baseBusy then
+            baseBusy = true
+            local okRun, result = pcall(AutoTune.runBaseTune, baseState.preset, baseState)
+            if okRun and result then
+                setBaseStatus(string.format("Applied (%s) @ %s", baseState.preset, os.date("%H:%M:%S")))
+            else
+                setBaseStatus("Failed — make sure the BASE TUNE panel is open")
+            end
+            baseBusy = false
+        end
+    end
+end)
+
+local ecuRunning, ecuBusy = false, false
+local ecuState = { preset = DEFAULT_PRESET, boostLow = 50, boostMid = 50, boostHigh = 50, timingLow = 50, timingMid = 50, timingHigh = 50 }
+local setEcuStatus = function() end
+
+task.spawn(function()
+    while alive do
+        task.wait(LOOP_EVERY)
+        if ecuRunning and not ecuBusy then
+            ecuBusy = true
+            local okRun, result = pcall(AutoTune.runEcuMap, ecuState.preset, ecuState)
+            if okRun and result then
+                setEcuStatus(string.format("Applied (%s) @ %s", ecuState.preset, os.date("%H:%M:%S")))
+            else
+                setEcuStatus("Failed — make sure ECU Map is unlocked and the panel is open")
+            end
+            ecuBusy = false
+        end
+    end
+end)
+
+-- =====================================================================
+-- AUTO BUY PARTS (Build tab) — per-section mode: Off / Recommended (best
+-- value score, pake formula dari recon Config.PartCost + field list
+-- "upgrade badge" bawaan game) / Manual: <tier>.
+--
+-- PENTING soal cost: Config.PartCost(engineCfg, slotId, tierIndex) itu
+-- harga ABSOLUT buat beli tier itu langsung (bukan selisih dari tier
+-- sebelumnya), dan skalanya naik ^1.3 dari "p" (faktor) x basis harga/HP
+-- engine yang kepasang. Makin mahal/gede HP engine lo, makin mahal SEMUA
+-- part. Makin tinggi tier, makin super-linear mahalnya -- makanya "beli
+-- termahal doang" sering boros.
+--
+-- Remote buy part: Remotes.Buy:InvokeServer("part", engineId, {slot=.., tier=..})
+-- kalau belum pernah dibeli, atau "equippart" kalau udah dimiliki
+-- (Config.Owns(build, slotId, tierIndex) -- "build" level, BUKAN profile
+-- level, karena ownership itu per-engine).
+-- =====================================================================
+local PARTS_LOOP_EVERY = 15
+local PartsState = {}          -- [slotId] = "Off" | "Recommended" | tierIndexNumber
+local VALUE_THRESHOLD = 0.8    -- diubah via slider "Value Threshold %"
+local partsRunning, partsBusy = false, false
+local setPartsStatus = function() end
+
+-- field yang dipake game sendiri buat hitung badge "+X%" di UI tiap tier.
+-- POS = makin tinggi makin bagus. NEG = makin rendah makin bagus (dibalik).
+local VALUE_POS = { "pow", "powNA", "torque", "low", "peak", "redline", "mech", "tol", "knock", "compKnock", "resist", "gasket", "cap" }
+local VALUE_NEG = { "heat", "inertia", "lag" }
+local VALUE_NORM = { mech = 1000, redline = 1000, peak = 1000, spool = 1000 } -- field rpm-ish dibagi biar sebanding sama field % (0-1)
+
+local function tierBenefit(tier)
+    local score = 0
+    for _, f in ipairs(VALUE_POS) do
+        local v = tier[f]
+        if v then score = score + v / (VALUE_NORM[f] or 1) end
+    end
+    for _, f in ipairs(VALUE_NEG) do
+        local v = tier[f]
+        if v then score = score - v / (VALUE_NORM[f] or 1) end
+    end
+    return score
+end
+
+-- approx dari flag yang ada di Config.Slots (Config.SlotVisible asli ga ke-dump,
+-- jadi ini best-effort niru logicnya dari flag needsTurbo/needsBlower/naOnly/
+-- bikeOnly/onlyD yang kelihatan di data)
+local function slotApplicable(engineCfg, derived, sel, slot)
+    if slot.bikeOnly and not engineCfg.bike then return false end
+    if slot.naOnly and derived.hasTurbo then return false end
+    if slot.needsTurbo and not derived.hasTurbo then return false end
+    if slot.needsBlower and (sel.induction or 0) ~= Config.SUPER_INDUCTION then return false end
+    if slot.onlyD and engineCfg.fuel ~= "diesel" then return false end
+    return true
+end
+
+local function bestValueTier(engineCfg, slot)
+    local stock = Config.StockTier(engineCfg, slot.id)
+    local candidates, maxRatio = {}, 0
+
+    for i = 0, #slot.tiers - 1 do
+        if Config.TierAvailable(engineCfg, slot, i) then
+            local tier = slot.tiers[i + 1]
+            local benefit = tierBenefit(tier)
+            if benefit > 0 then
+                local cost = Config.PartCost(engineCfg, slot.id, i)
+                local ratio = cost <= 0 and math.huge or (benefit / cost)
+                table.insert(candidates, { tier = i, ratio = ratio })
+                if ratio > maxRatio then maxRatio = ratio end
+            end
+        end
+    end
+
+    if maxRatio <= 0 then return stock end
+
+    local chosen = stock
+    for _, c in ipairs(candidates) do
+        if c.ratio >= maxRatio * VALUE_THRESHOLD and c.tier > chosen then
+            chosen = c.tier
+        end
+    end
+    return chosen
+end
+
+local function buyOrEquipPart(engineId, slotId, tierIndex, build)
+    local owned = Config.Owns(build, slotId, tierIndex)
+    local action = owned and "equippart" or "part"
+    local okBuy, result = pcall(function()
+        return Remotes.Buy:InvokeServer(action, engineId, { slot = slotId, tier = tierIndex })
+    end)
+    return okBuy and result ~= false
+end
+
+local function autoPartsCycle()
+    local data = getEngineData()
+    if not data then setPartsStatus("Gagal baca engine data"); return end
+    local profile = getProfile()
+    if not profile then setPartsStatus("Gagal baca profile"); return end
+
+    local engineId, engineCfg, build, derived = data.engineId, data.engineCfg, data.build, data.derived
+    local sel = build.sel or {}
+    local money = profile.money or 0
+
+    for _, slot in ipairs(Config.Slots) do
+        local state = PartsState[slot.id]
+        if state and state ~= "Off" and slotApplicable(engineCfg, derived, sel, slot) then
+            local targetTier
+            if state == "Recommended" then
+                targetTier = bestValueTier(engineCfg, slot)
+            elseif type(state) == "number" then
+                targetTier = state
+            end
+
+            if targetTier and Config.TierAvailable(engineCfg, slot, targetTier) then
+                local current = sel[slot.id] or Config.StockTier(engineCfg, slot.id)
+                if current ~= targetTier then
+                    local cost = Config.PartCost(engineCfg, slot.id, targetTier)
+                    local owned = Config.Owns(build, slot.id, targetTier)
+                    if owned or cost <= money then
+                        local ok = buyOrEquipPart(engineId, slot.id, targetTier, build)
+                        if ok then
+                            setPartsStatus(slot.name .. " -> " .. Config.TierName(engineCfg, slot, targetTier) .. "  @ " .. os.date("%H:%M:%S"))
+                            local freshProfile = getProfile()
+                            if freshProfile then
+                                money = freshProfile.money or money
+                                build = Config.NormalizeBuild(engineCfg, freshProfile.builds and freshProfile.builds[engineId])
+                                sel = build.sel or {}
+                            end
+                        else
+                            setPartsStatus("Gagal beli " .. slot.name)
+                        end
+                        task.wait(0.4)
+                    else
+                        setPartsStatus(slot.name .. ": butuh $" .. math.floor(cost - money) .. " lagi")
+                    end
+                end
+            end
+        end
+    end
+end
+
+task.spawn(function()
+    while alive do
+        task.wait(PARTS_LOOP_EVERY)
+        if partsRunning and not partsBusy then
+            partsBusy = true
+            local okRun, err = pcall(autoPartsCycle)
+            if not okRun then setPartsStatus("Error: " .. tostring(err)) end
+            partsBusy = false
+        end
+    end
+end)
+
+-- =====================================================================
+-- GUI
+-- =====================================================================
+local function icon(...)
+    for _, name in ipairs({ ... }) do
+        local okI, found = pcall(WindUI.Creator.Icon, name)
+        if okI and found then return name end
+    end
+    return "info"
+end
+
+WindUI:AddTheme({
+    Name = "RansBlox",
+    Accent = Color3.fromHex("#FF8200"),
+    Background = Color3.fromHex("#0B0B0D"),
+    BackgroundTransparency = 0.02,
+    Text = Color3.fromHex("#F5F5F5"),
+    Outline = Color3.fromHex("#27272A"),
+    Placeholder = Color3.fromHex("#FFB066"),
+    Button = Color3.fromHex("#EA6F00"),
+    Icon = Color3.fromHex("#FF8200"),
+    Hover = Color3.fromHex("#1F1F23"),
+    WindowBackground = WindUI:Gradient({
+        ["0"]   = { Color = Color3.fromHex("#1C1006"), Transparency = 0 },
+        ["100"] = { Color = Color3.fromHex("#0B0B0D"), Transparency = 0 },
+    }, { Rotation = 135 }),
+    WindowShadow = Color3.fromHex("#000000"),
+    WindowTopbarTitle = Color3.fromHex("#FFFFFF"),
+    WindowTopbarAuthor = Color3.fromHex("#FF9F40"),
+    WindowTopbarIcon = Color3.fromHex("#FF8200"),
+    WindowTopbarButtonIcon = Color3.fromHex("#FF8200"),
+    TabBackground = Color3.fromHex("#18181B"),
+    TabTitle = Color3.fromHex("#F5F5F5"),
+    TabIcon = Color3.fromHex("#FF8200"),
+    ElementBackground = Color3.fromHex("#161618"),
+    ElementTitle = Color3.fromHex("#F5F5F5"),
+    ElementDesc = Color3.fromHex("#A8A29E"),
+    ElementIcon = Color3.fromHex("#FF8200"),
+    Toggle = Color3.fromHex("#FF8200"),
+    ToggleBar = Color3.fromHex("#2A2A2E"),
+    Slider = Color3.fromHex("#FF8200"),
+    SliderThumb = Color3.fromHex("#FFFFFF"),
+})
+
+local Window = WindUI:CreateWindow({
+    Title = HUB_NAME,
+    Author = "Ransblox Scripts",
+    Icon = "gauge",
+    Theme = "RansBlox",
+    NewElements = true,
+    Folder = HUB_NAME,
+    Size = UDim2.fromOffset(640, 940),
+    Radius = 20,
+    ElementsRadius = 16,
+    ShadowTransparency = 0.6,
+    User = { Enabled = true },
+    Topbar = { Height = 44, ButtonsType = "Mac" },
+    HideSearchBar = false,
+    OpenButton = {
+        Title = HUB_NAME,
+        CornerRadius = UDim.new(1, 0),
+        StrokeThickness = 3,
+        Enabled = true,
+        Draggable = true,
+        OnlyMobile = false,
+        Scale = 0.5,
+        Color = ColorSequence.new(Color3.fromHex("#FF9A1F"), Color3.fromHex("#FF6A00")),
+    },
+    ToggleKey = Enum.KeyCode.RightControl,
+})
+
+Window:Tag({ Title = VERSION, Icon = "youtube", Color = Color3.fromHex("#FF8200"), Border = true })
+Window:Tag({ Title = "FREE", Icon = "badge-check", Color = Color3.fromHex("#22C55E"), Border = true })
+
+local Tabs = {}
+Tabs.ReadThis = Window:Tab({ Title = "Read This",  Icon = icon("book-open", "alert-triangle"), IconColor = Color3.fromHex("#FF8200"), IconShape = "Circle" })
+Tabs.Home     = Window:Tab({ Title = "Home",      Icon = icon("house", "home"),   IconColor = Color3.fromHex("#FF8200"), IconShape = "Circle" })
+Tabs.AutoFarm = Window:Tab({ Title = "Auto Farm",  Icon = icon("zap", "flame"),    IconColor = Color3.fromHex("#FF8200"), IconShape = "Circle" })
+Tabs.Tuning   = Window:Tab({ Title = "Tuning",     Icon = icon("gauge", "sliders"),IconColor = Color3.fromHex("#FF8200"), IconShape = "Circle" })
+Tabs.Engines  = Window:Tab({ Title = "Engines",    Icon = icon("car", "cog"),      IconColor = Color3.fromHex("#FF8200"), IconShape = "Circle" })
+Tabs.Build    = Window:Tab({ Title = "Build",      Icon = icon("wrench", "cog"),   IconColor = Color3.fromHex("#FF8200"), IconShape = "Circle" })
+Tabs.Misc     = Window:Tab({ Title = "Misc",       Icon = icon("info"),            IconColor = Color3.fromHex("#FF8200"), IconShape = "Circle" })
+
+local function section(tab, title, iconName)
+    return tab:Section({ Title = title, Icon = icon(iconName), Box = true, BoxBorder = true, Opened = false })
+end
+
+local function openSection(tab, title, iconName)
+    return tab:Section({ Title = title, Icon = icon(iconName), Box = true, BoxBorder = true, Opened = true })
+end
+
+local function pickValue(v)
+    if type(v) == "table" then v = v.Title or v.Name or v[1] end
+    return tostring(v)
+end
+
+local function copyLink(name, link)
+    pcall(function() setclipboard(link) end)
+    WindUI:Notify({ Title = name, Content = "Link copied to clipboard!", Icon = "check", Duration = 2 })
+end
+
+-- ===== READ THIS TAB =====
+local PlatformBox = openSection(Tabs.ReadThis, "Platform Support", "smartphone")
+PlatformBox:Paragraph({
+    Title = "Built for mobile, not PC",
+    Desc = "Two features in here fire synthetic click signals instead of calling "
+        .. "game functions directly, and both only line up with the mobile layout:",
+})
+PlatformBox:Paragraph({
+    Title = "1. Auto Run Dyno (Auto Farm tab)",
+    Desc = "clickButton/holdNitrous use firesignal on the Start/Dyno/NOS button "
+        .. "instances from the mobile dock. The PC layout doesn't expose the same "
+        .. "instances, so the clicks fire into nothing — no error, no effect.",
+})
+PlatformBox:Paragraph({
+    Title = "2. Base Tune (Tuning tab)",
+    Desc = "dragSlider computes its click point from each slider's "
+        .. "AbsolutePosition/AbsoluteSize, which is only correct on the mobile "
+        .. "layout. On PC the sliders sit at different coordinates, so the drag "
+        .. "misses and the slider doesn't move.",
+})
+PlatformBox:Paragraph({
+    Title = "Everything else is fine on PC",
+    Desc = "ECU Map, Auto Ride, Auto Shift, Engines and Build (Auto Buy Parts) all "
+        .. "call remotes/handlers directly and don't depend on button positions, so "
+        .. "those work on any device.",
+})
+
+-- ===== HOME TAB =====
+local AboutBox = openSection(Tabs.Home, "Ransblox Scripts", "user")
+AboutBox:Paragraph({
+    Title = "Welcome!",
+    Desc = "I make Roblox script showcases on YouTube and run a free script hub. "
+        .. "New scripts drop on the channel and the website, so subscribe to catch them first.",
+})
+
+local FreeBox = openSection(Tabs.Home, "100% Free Script", "shield-check")
+FreeBox:Paragraph({
+    Title = "This script is free",
+    Desc = "No key system, no payments, no subscription. It was never sold and it never will be.",
+})
+
+local LinkBox = openSection(Tabs.Home, "Official Links", "link")
+local LinkGroup = LinkBox:Group()
+LinkGroup:Button({
+    Title = "YouTube", Desc = "Ransblox Scripts - subscribe for more scripts", Icon = "youtube",
+    Color = "Red",
+    Callback = function() copyLink("YouTube", YT_LINK) end,
+})
+LinkGroup:Button({
+    Title = "Website", Desc = "ransblox.net - script hub & request page", Icon = "globe",
+    Callback = function() copyLink("Website", WEB_LINK) end,
+})
+
+-- ===== AUTO FARM TAB =====
+local AutoRunDynoBox = section(Tabs.AutoFarm, "Auto Run Dyno", "gauge")
+AutoRunDynoBox:Toggle({
+    Title = "Auto Run Dyno",
+    Desc = "Starts the engine, pulls the dyno, fires nitrous, repeats.",
+    Value = false,
+    Callback = function(v)
+        dynoRunning = v
+        setDynoStatus(v and "Running..." or "Stopped")
+    end,
+})
+local DynoStatusP = AutoRunDynoBox:Paragraph({ Title = "Status", Desc = "Stopped" })
+setDynoStatus = function(text) pcall(function() DynoStatusP:SetDesc(text) end) end
+
+local AutoRideBox = section(Tabs.AutoFarm, "Auto Ride", "wind")
+AutoRideBox:Toggle({
+    Title = "Gas Hold",
+    Desc = "Holds throttle and auto-shifts. Protection below only works while this is on.",
+    Value = false,
+    Callback = function(v) gasHeldRunning = v end,
+})
+AutoRideBox:Toggle({
+    Title = "Auto Shift",
+    Desc = "Manual-shifts by RPM. Independent — works with Gas Hold on or off.",
+    Value = false,
+    Callback = function(v) autoShiftRunning = v end,
+})
+AutoRideBox:Toggle({
+    Title = "Overheat Protection",
+    Desc = "Cuts gas above Lift temp, resumes below Safe temp. Needs Gas Hold on.",
+    Value = true,
+    Callback = function(v) overheatProtectOn = v end,
+})
+AutoRideBox:Slider({
+    Title = "Overheat Lift", Flag = "OverheatLift", Desc = "Coolant temp that cuts gas",
+    Icons = { From = "thermometer", To = "flame" },
+    Step = 1, Value = { Min = 80, Max = 115, Default = COOLANT_LIFT },
+    Callback = function(v) COOLANT_LIFT = v end,
+})
+AutoRideBox:Slider({
+    Title = "Overheat Safe", Flag = "OverheatSafe", Desc = "Coolant temp that resumes gas",
+    Icons = { From = "snowflake", To = "thermometer" },
+    Step = 1, Value = { Min = 60, Max = 100, Default = COOLANT_SAFE },
+    Callback = function(v) COOLANT_SAFE = v end,
+})
+AutoRideBox:Toggle({
+    Title = "Knock Protection",
+    Desc = "Caps gas above Lift knock, resumes below Safe knock. Needs Gas Hold on.",
+    Value = true,
+    Callback = function(v) knockProtectOn = v end,
+})
+AutoRideBox:Slider({
+    Title = "Knock Lift", Flag = "KnockLift", Desc = "Knock value that caps gas",
+    Icons = { From = "zap", To = "zap-off" },
+    Step = 0.05, Value = { Min = 0.2, Max = 1, Default = KNOCK_LIFT },
+    Callback = function(v) KNOCK_LIFT = v end,
+})
+AutoRideBox:Slider({
+    Title = "Knock Safe", Flag = "KnockSafe", Desc = "Knock value that resumes full gas",
+    Icons = { From = "zap-off", To = "zap" },
+    Step = 0.05, Value = { Min = 0.1, Max = 0.8, Default = KNOCK_SAFE },
+    Callback = function(v) KNOCK_SAFE = v end,
+})
+
+-- ===== TUNING TAB =====
+local TuningNoticeBox = Tabs.Tuning:Section({
+    Title = "Notice",
+    Icon = icon("alert-triangle", "bell-ring", "megaphone"),
+    IconColor = Color3.fromHex("#FF8200"),
+    Color = "Orange",
+    Box = true,
+    BoxBorder = true,
+    Opened = true,
+})
+TuningNoticeBox:Paragraph({
+    Title = "You must open the TUNE tab first",
+    Desc = "Open TUNE in-game first. ECU Map also needs a Standalone/Motorsport ECU installed.",
+})
+
+local BaseTuneBox = section(Tabs.Tuning, "Base Tune", "sliders")
+
+local function describeBasePreset(presetName)
+    if presetName == "Manual" then return "Using the sliders above." end
+    if presetName == "Safe" then
+        local p = BASE_PRESETS.Safe
+        return string.format(
+            "Matches game default: Timing %+.1f deg | AFR %.1f | Rev limit %d rpm | Launch %d rpm",
+            p.timingAbs, p.afrAbs, p.revLimitAbs, p.launchAbs
+        )
+    end
+    local p = BASE_PRESETS[presetName] or BASE_PRESETS.Risky
+    return string.format(
+        "Timing margin %.1f deg | AFR %.1f | Rev margin %d | Boost margin %.0f%%",
+        p.timingMargin, p.afr, p.revMargin, p.boostMargin * 100
+    )
+end
+
+local BasePreviewP
+local BaseManualSliders = {}
+
+local function setBaseManualSlidersVisible(visible)
+    for _, slider in ipairs(BaseManualSliders) do
+        pcall(function() slider.SliderFrame.UIElements.Main.Visible = visible end)
+    end
+end
+
+BaseTuneBox:Dropdown({
+    Title = "Preset",
+    Flag = "BaseTunePreset",
+    Desc = "Safe = default. Risky = more HP, more risk.",
+    Values = { "Safe", "Risky", "Manual" },
+    Value = DEFAULT_PRESET,
+    Callback = function(v)
+        v = pickValue(v)
+        baseState.preset = v
+        pcall(function() BasePreviewP:SetDesc(describeBasePreset(v)) end)
+        setBaseManualSlidersVisible(v == "Manual")
+    end,
+})
+
+BasePreviewP = BaseTuneBox:Paragraph({ Title = "Preview", Desc = describeBasePreset(DEFAULT_PRESET) })
+
+table.insert(BaseManualSliders, BaseTuneBox:Slider({
+    Title = "Timing %", Flag = "BaseTimingPct", Desc = "Manual only",
+    Icons = { From = "gauge", To = "zap" },
+    Step = 5, Value = { Min = 0, Max = 100, Default = 50 },
+    Callback = function(v) baseState.timing = v end,
+}))
+table.insert(BaseManualSliders, BaseTuneBox:Slider({
+    Title = "AFR %", Flag = "BaseAfrPct", Desc = "Manual only",
+    Icons = { From = "droplet", To = "flame" },
+    Step = 5, Value = { Min = 0, Max = 100, Default = 50 },
+    Callback = function(v) baseState.afr = v end,
+}))
+table.insert(BaseManualSliders, BaseTuneBox:Slider({
+    Title = "Rev Limit %", Flag = "BaseRevPct", Desc = "Manual only",
+    Icons = { From = "arrow-down", To = "arrow-up" },
+    Step = 5, Value = { Min = 0, Max = 100, Default = 50 },
+    Callback = function(v) baseState.revLimit = v end,
+}))
+table.insert(BaseManualSliders, BaseTuneBox:Slider({
+    Title = "Launch RPM %", Flag = "BaseLaunchPct", Desc = "Manual only",
+    Icons = { From = "flag", To = "rocket" },
+    Step = 5, Value = { Min = 0, Max = 100, Default = 50 },
+    Callback = function(v) baseState.launchRPM = v end,
+}))
+table.insert(BaseManualSliders, BaseTuneBox:Slider({
+    Title = "Boost %", Flag = "BaseBoostPct", Desc = "Manual only, skipped on NA engines",
+    Icons = { From = "wind", To = "zap" },
+    Step = 5, Value = { Min = 0, Max = 100, Default = 50 },
+    Callback = function(v) baseState.boost = v end,
+}))
+
+setBaseManualSlidersVisible(DEFAULT_PRESET == "Manual")
+
+BaseTuneBox:Toggle({
+    Title = "Auto Apply Base Tune",
+    Desc = "Loops every " .. LOOP_EVERY .. "s",
+    Value = true,
+    Callback = function(v)
+        baseRunning = v
+        setBaseStatus(v and "Running..." or "Stopped")
+    end,
+})
+baseRunning = true
+
+local BaseStatusP = BaseTuneBox:Paragraph({ Title = "Status", Desc = "Running..." })
+setBaseStatus = function(text) pcall(function() BaseStatusP:SetDesc(text) end) end
+
+local EcuMapBox = section(Tabs.Tuning, "ECU Map", "cpu")
+
+local function describeEcuPreset(presetName)
+    if presetName == "Manual" then return "Using the sliders above." end
+    local p = ECU_PRESETS[presetName] or ECU_PRESETS.Safe
+    return string.format(
+        "Boost L/M/H: %.2f / %.2f / %.2f | Timing L/M/H: %.1f / %.1f / %.1f deg",
+        p.boost[1], p.boost[2], p.boost[3], p.timing[1], p.timing[2], p.timing[3]
+    )
+end
+
+local EcuPreviewP
+local EcuManualSliders = {}
+
+local function setEcuManualSlidersVisible(visible)
+    for _, slider in ipairs(EcuManualSliders) do
+        pcall(function() slider.SliderFrame.UIElements.Main.Visible = visible end)
+    end
+end
+
+EcuMapBox:Dropdown({
+    Title = "Preset",
+    Flag = "EcuMapPreset",
+    Desc = "Safe = conservative. Risky = more HP, more risk.",
+    Values = { "Safe", "Risky", "Manual" },
+    Value = DEFAULT_PRESET,
+    Callback = function(v)
+        v = pickValue(v)
+        ecuState.preset = v
+        pcall(function() EcuPreviewP:SetDesc(describeEcuPreset(v)) end)
+        setEcuManualSlidersVisible(v == "Manual")
+    end,
+})
+
+EcuPreviewP = EcuMapBox:Paragraph({ Title = "Preview", Desc = describeEcuPreset(DEFAULT_PRESET) })
+
+table.insert(EcuManualSliders, EcuMapBox:Slider({
+    Title = "Boost Low RPM %", Flag = "EcuBoostLow", Desc = "Manual only",
+    Icons = { From = "wind", To = "zap" },
+    Step = 5, Value = { Min = 0, Max = 100, Default = 50 },
+    Callback = function(v) ecuState.boostLow = v end,
+}))
+table.insert(EcuManualSliders, EcuMapBox:Slider({
+    Title = "Boost Mid RPM %", Flag = "EcuBoostMid", Desc = "Manual only",
+    Icons = { From = "wind", To = "zap" },
+    Step = 5, Value = { Min = 0, Max = 100, Default = 50 },
+    Callback = function(v) ecuState.boostMid = v end,
+}))
+table.insert(EcuManualSliders, EcuMapBox:Slider({
+    Title = "Boost High RPM %", Flag = "EcuBoostHigh", Desc = "Manual only",
+    Icons = { From = "wind", To = "zap" },
+    Step = 5, Value = { Min = 0, Max = 100, Default = 50 },
+    Callback = function(v) ecuState.boostHigh = v end,
+}))
+table.insert(EcuManualSliders, EcuMapBox:Slider({
+    Title = "Timing Low RPM %", Flag = "EcuTimingLow", Desc = "Manual only",
+    Icons = { From = "gauge", To = "flame" },
+    Step = 5, Value = { Min = 0, Max = 100, Default = 50 },
+    Callback = function(v) ecuState.timingLow = v end,
+}))
+table.insert(EcuManualSliders, EcuMapBox:Slider({
+    Title = "Timing Mid RPM %", Flag = "EcuTimingMid", Desc = "Manual only",
+    Icons = { From = "gauge", To = "flame" },
+    Step = 5, Value = { Min = 0, Max = 100, Default = 50 },
+    Callback = function(v) ecuState.timingMid = v end,
+}))
+table.insert(EcuManualSliders, EcuMapBox:Slider({
+    Title = "Timing High RPM %", Flag = "EcuTimingHigh", Desc = "Manual only",
+    Icons = { From = "gauge", To = "flame" },
+    Step = 5, Value = { Min = 0, Max = 100, Default = 50 },
+    Callback = function(v) ecuState.timingHigh = v end,
+}))
+
+setEcuManualSlidersVisible(DEFAULT_PRESET == "Manual")
+
+EcuMapBox:Toggle({
+    Title = "Auto Apply ECU Map",
+    Desc = "Loops every " .. LOOP_EVERY .. "s",
+    Value = true,
+    Callback = function(v)
+        ecuRunning = v
+        setEcuStatus(v and "Running..." or "Stopped")
+    end,
+})
+ecuRunning = true
+
+local EcuStatusP = EcuMapBox:Paragraph({ Title = "Status", Desc = "Running..." })
+setEcuStatus = function(text) pcall(function() EcuStatusP:SetDesc(text) end) end
+
+-- ===== ENGINES TAB =====
+local EngineList = {}
+for id, cfg in pairs(Config.ById) do
+    table.insert(EngineList, { id = id, name = cfg.name, code = cfg.code, price = cfg.price or 0, vip = cfg.vip })
+end
+table.sort(EngineList, function(a, b) return a.price < b.price end)
+
+local function abbrevPrice(n)
+    if n >= 1000 then return string.format("%gk", n / 1000) end
+    return tostring(n)
+end
+
+local EngineLabelToId, EngineDropdownValues = {}, {}
+for _, e in ipairs(EngineList) do
+    local priceText = e.vip and "VIP" or ("$" .. abbrevPrice(e.price))
+    local label = string.format('%s <font color="#FF8200">%s</font>', e.code, priceText)
+    EngineLabelToId[label] = e.id
+    table.insert(EngineDropdownValues, label)
+end
+
+local EngineBox = section(Tabs.Engines, "Engine Garage", "car")
+
+local selectedEngineId = EngineList[1] and EngineList[1].id
+EngineBox:Dropdown({
+    Title = "Target Engine",
+    Flag = "EngineGarageTarget",
+    Desc = "Engine to buy + equip",
+    Values = EngineDropdownValues,
+    Value = EngineDropdownValues[1],
+    Callback = function(v)
+        v = pickValue(v)
+        selectedEngineId = EngineLabelToId[v]
+    end,
+})
+
+local setEngineStatus = function(_) end
+
+local AUTO_ENGINE_EVERY = 3
+local autoEngineRunning, autoEngineBusy = false, false
+
+local function autoEngineCycle()
+    if not selectedEngineId then return end
+    local profile = getProfile()
+    local cfg = Config.ById[selectedEngineId]
+    if not profile or not cfg then return end
+
+    local owned = profile.owned and profile.owned[selectedEngineId]
+    local equipped = profile.equipped == selectedEngineId
+    if equipped then
+        setEngineStatus(cfg.code .. " already equipped")
+        return
+    end
+
+    if not owned then
+        if not cfg.vip and (profile.money or 0) < (cfg.price or 0) then
+            setEngineStatus(string.format("Need $%d for %s", cfg.price or 0, cfg.code))
+            return
+        end
+        setEngineStatus("Buying " .. cfg.code .. "...")
+        local okBuy, resultOk = pcall(function() return Remotes.Buy:InvokeServer("engine", selectedEngineId) end)
+        if not (okBuy and resultOk ~= false) then
+            setEngineStatus("Buy failed: " .. tostring(resultOk))
+            return
+        end
+    end
+
+    setEngineStatus("Equipping " .. cfg.code .. "...")
+    local okEq, eqOk = pcall(function() return Remotes.Buy:InvokeServer("equip", selectedEngineId) end)
+    setEngineStatus(okEq and eqOk ~= false and (cfg.code .. " equipped!") or ("Equip failed: " .. tostring(eqOk)))
+end
+
+task.spawn(function()
+    while alive do
+        task.wait(AUTO_ENGINE_EVERY)
+        if autoEngineRunning and not autoEngineBusy then
+            autoEngineBusy = true
+            pcall(autoEngineCycle)
+            autoEngineBusy = false
+        end
+    end
+end)
+
+EngineBox:Toggle({
+    Title = "Auto Buy + Equip",
+    Desc = "Buys the target above if not owned, then equips it. Loops every " .. AUTO_ENGINE_EVERY .. "s.",
+    Value = false,
+    Callback = function(v)
+        autoEngineRunning = v
+        setEngineStatus(v and "Running..." or "Stopped")
+    end,
+})
+
+-- ===== BUILD TAB (Auto Buy Parts) =====
+local PartsNoticeBox = openSection(Tabs.Build, "Notice", "alert-triangle")
+PartsNoticeBox:Paragraph({
+    Title = "Semua section default OFF",
+    Desc = "Pilih 'Recommended' kalau mau auto-pick tier paling worth-it (bukan asal termahal), "
+        .. "atau 'Manual: <nama tier>' kalau mau nentuin sendiri. Section yang OFF ga disentuh sama sekali.",
+})
+
+local PartsControlBox = section(Tabs.Build, "Auto Apply", "play")
+PartsControlBox:Slider({
+    Title = "Value Threshold %",
+    Flag = "PartsValueThreshold",
+    Desc = "Makin tinggi = makin pelit (cuma naik ke tier yg efisiensinya nyaris sebagus yang terbaik). Makin rendah = makin royal naikin tier walau value/$ udah mulai turun.",
+    Icons = { From = "trending-down", To = "trending-up" },
+    Step = 5, Value = { Min = 50, Max = 100, Default = 80 },
+    Callback = function(v) VALUE_THRESHOLD = v / 100 end,
+})
+PartsControlBox:Toggle({
+    Title = "Auto Apply Parts",
+    Desc = "Loop tiap " .. PARTS_LOOP_EVERY .. "s, proses semua section yang bukan Off.",
+    Value = false,
+    Callback = function(v)
+        partsRunning = v
+        setPartsStatus(v and "Running..." or "Stopped")
+    end,
+})
+PartsControlBox:Button({
+    Title = "Run Once Now",
+    Desc = "Proses sekali tanpa nunggu loop",
+    Icon = "play",
+    Callback = function() task.spawn(autoPartsCycle) end,
+})
+local PartsStatusP = PartsControlBox:Paragraph({ Title = "Status", Desc = "Stopped" })
+setPartsStatus = function(text) pcall(function() PartsStatusP:SetDesc(text) end) end
+
+local function buildPartValues(slot)
+    local values = { "Off", "Recommended" }
+    for i = 0, #slot.tiers - 1 do
+        local t = slot.tiers[i + 1]
+        table.insert(values, "Manual: " .. (t.name or ("Tier " .. i)))
+    end
+    return values
+end
+
+local function parsePartValue(slot, v)
+    if v == "Off" or v == "Recommended" then return v end
+    for i = 0, #slot.tiers - 1 do
+        local t = slot.tiers[i + 1]
+        if ("Manual: " .. (t.name or ("Tier " .. i))) == v then
+            return i
+        end
+    end
+    return "Off"
+end
+
+local GROUP_ORDER = { "INDUCTION", "TOP END", "BOTTOM END", "FUEL & ECU", "COOLING", "EXHAUST", "SOUND", "DRIVETRAIN" }
+local GROUP_ICON = {
+    ["INDUCTION"] = "wind", ["TOP END"] = "cog", ["BOTTOM END"] = "cog",
+    ["FUEL & ECU"] = "cpu", ["COOLING"] = "snowflake", ["EXHAUST"] = "flame",
+    ["SOUND"] = "volume-2", ["DRIVETRAIN"] = "settings",
+}
+local GroupBoxes = {}
+for _, g in ipairs(GROUP_ORDER) do
+    GroupBoxes[g] = section(Tabs.Build, g, GROUP_ICON[g] or "box")
+end
+
+for _, slot in ipairs(Config.Slots) do
+    PartsState[slot.id] = "Off"
+    local box = GroupBoxes[slot.group]
+    if box then
+        local hint = slot.needsTurbo and "butuh turbo" or (slot.needsBlower and "butuh supercharger" or (slot.bikeOnly and "bike only" or (slot.naOnly and "NA only" or (slot.onlyD and "diesel only" or " "))))
+        box:Dropdown({
+            Title = slot.name,
+            Flag = "Part_" .. slot.id,
+            Desc = hint,
+            Values = buildPartValues(slot),
+            Value = "Off",
+            Callback = function(v)
+                v = pickValue(v)
+                PartsState[slot.id] = parsePartValue(slot, v)
+            end,
+        })
+    end
+end
+
+-- ===== MISC TAB =====
+local UIBox = section(Tabs.Misc, "Interface", "palette")
+UIBox:Toggle({
+    Title = "Glass Mode", Desc = "Makes the window slightly transparent",
+    Value = false,
+    Callback = function(v) Window:ToggleTransparency(v) end,
+})
+UIBox:Slider({
+    Title = "UI Scale", Desc = "Lower it if the GUI is too big on mobile", Step = 0.05,
+    Icons = { From = "minimize-2", To = "maximize-2" },
+    Value = { Min = 0.7, Max = 1.2, Default = 1 },
+    Callback = function(v) Window:SetUIScale(v) end,
+})
+UIBox:Keybind({
+    Title = "Toggle GUI",
+    Desc = "Key to show/hide the window",
+    Value = "RightControl",
+    Callback = function(key)
+        local ok2, kc = pcall(function() return Enum.KeyCode[key] end)
+        if ok2 and kc then Window:Toggle() end
+    end,
+})
+
+local ConfigBox = section(Tabs.Misc, "Config", "save")
+local ConfigStatusP = ConfigBox:Paragraph({
+    Title = "Auto-save",
+    Desc = "Dropdowns/sliders with a Flag auto-save on change and reload next time you join.",
+})
+local ConfigGroup = ConfigBox:Group()
+ConfigGroup:Button({
+    Title = "Save Now", Desc = "Save your current settings", Icon = "save",
+    Callback = function()
+        if Window.CurrentConfig then
+            local ok2 = pcall(function() Window.CurrentConfig:Save() end)
+            if ok2 then
+                WindUI:Notify({ Title = "Config", Content = "Settings saved!", Icon = "check", Duration = 2 })
+                pcall(function() ConfigStatusP:SetDesc("Last saved just now.") end)
+            else
+                WindUI:Notify({ Title = "Config", Content = "Couldn't save settings.", Icon = "x", Duration = 3 })
+            end
+        end
+    end,
+})
+ConfigGroup:Button({
+    Title = "Load Saved", Desc = "Load your last saved settings", Icon = "upload",
+    Callback = function()
+        if Window.CurrentConfig then
+            local ok2 = pcall(function() Window.CurrentConfig:Load() end)
+            if ok2 then
+                WindUI:Notify({ Title = "Config", Content = "Settings loaded!", Icon = "check", Duration = 2 })
+            else
+                WindUI:Notify({ Title = "Config", Content = "No saved settings found.", Icon = "x", Duration = 3 })
+            end
+        end
+    end,
+})
+
+-- ===== UNLOAD =====
+local function unload()
+    if _G.AES_Unloaded == Window then return end
+    _G.AES_Unloaded = Window
+    alive = false
+    baseRunning = false
+    ecuRunning = false
+    dynoRunning = false
+    gasHeldRunning = false
+    autoShiftRunning = false
+    autoEngineRunning = false
+    partsRunning = false
+    if Sim and originalSimStep then
+        pcall(function() hookfunction(Sim.Step, originalSimStep) end)
+    end
+    for _, c in ipairs(Connections) do pcall(function() c:Disconnect() end) end
+    pcall(function() Window:Destroy() end)
+    _G.AES_Unload = nil
+end
+_G.AES_Unload = unload
+
+local DangerBox = section(Tabs.Misc, "Script", "power")
+DangerBox:Button({
+    Title = "Unload Script", Desc = "Removes the GUI and stops everything", Icon = "x",
+    Callback = unload,
+})
+
+Tabs.Misc:Paragraph({ Title = HUB_NAME, Desc = "Made by Ransblox Scripts • " .. VERSION })
+
+if Window.Folder and Window.ConfigManager then
+    Window.ConfigManager:CreateConfig("default", true)
+end
