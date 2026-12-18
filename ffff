@@ -1,0 +1,512 @@
+------------------------------------------------------------
+-- car_flip_autobuy_then_spawn.lua
+-- Beli sekali -> spawn ride itu -> teleport masuk -> ikutin GPS route
+-- -> berhenti 20 stud dari titik akhir -> exit mobil
+------------------------------------------------------------
+local Players = game:GetService("Players")
+local ReplicatedStorage = game:GetService("ReplicatedStorage")
+
+local LocalPlayer = Players.LocalPlayer
+local Flipbook = ReplicatedStorage:WaitForChild("Flipbook")
+local Remotes = Flipbook:WaitForChild("Remotes")
+local MarketFetch = Remotes:WaitForChild("MarketFetch")
+local MarketAction = Remotes:WaitForChild("MarketAction")
+local MarketPush = Remotes:WaitForChild("MarketPush")
+local Fees = require(Flipbook:WaitForChild("Fees"))
+local RarityModule = require(Flipbook:WaitForChild("Rarity"))
+local VehicleKeys = require(Flipbook:WaitForChild("VehicleKeys"))
+
+local VehiclesFolder = workspace:WaitForChild("Vehicles")
+
+local MIN_MARGIN = 0.25
+local SCAN_INTERVAL = 1
+local ATTEMPT_COOLDOWN = 5
+local SPAWN_WAIT_TIMEOUT = 15
+local DEBUG = true
+
+local state = {
+    listings = {},
+    cash = 0,
+}
+
+local recentAttempts = {}
+
+local function dprint(...)
+    if DEBUG then
+        print("[autobuy]", ...)
+    end
+end
+
+-- ===== AUTO-BUY (persis aslinya) =====
+
+local function estimateValue(listing)
+    if listing.comps and #listing.comps > 0 then
+        local sum = 0
+        for _, comp in ipairs(listing.comps) do
+            sum = sum + (comp.price or 0)
+        end
+        return sum / #listing.comps
+    elseif listing.estLo and listing.estHi then
+        return (listing.estLo + listing.estHi) / 2
+    end
+    return nil
+end
+
+local function isGoodDeal(price, estValue, minMargin)
+    minMargin = minMargin or MIN_MARGIN
+    if not estValue or not price then
+        return false
+    end
+    local netValue = Fees.net(estValue)
+    local profit = netValue - price
+    return price * minMargin <= profit
+end
+
+local function wasRecentlyAttempted(listingId)
+    local lastAttempt = recentAttempts[listingId]
+    return lastAttempt and (os.clock() - lastAttempt) < ATTEMPT_COOLDOWN
+end
+
+local function pickBestListing()
+    local best, bestPrice = nil, nil
+    local total, hasEstimate, goodCount, affordableGoodCount = 0, 0, 0, 0
+
+    for _, listing in ipairs(state.listings) do
+        if not listing.isProperty and not listing.isBusiness and not listing.isPart then
+            total = total + 1
+            local price = listing.asking or listing.deal
+            local affordable = price and price <= state.cash
+            local eligible = not listing.own
+                and not listing.pending
+                and not listing.hot
+                and not wasRecentlyAttempted(listing.id)
+            local estValue = estimateValue(listing)
+
+            if estValue then
+                hasEstimate = hasEstimate + 1
+            end
+
+            local good = eligible and isGoodDeal(price, estValue, MIN_MARGIN)
+            if good then
+                goodCount = goodCount + 1
+            end
+
+            if affordable and good then
+                affordableGoodCount = affordableGoodCount + 1
+                if not best or price > bestPrice then
+                    best = listing
+                    bestPrice = price
+                end
+            end
+        end
+    end
+
+    dprint(("scan: %d vehicle listings, %d ada estimasi, %d good deal, %d affordable+good")
+        :format(total, hasEstimate, goodCount, affordableGoodCount))
+
+    return best
+end
+
+local function tryBuy(listing)
+    recentAttempts[listing.id] = os.clock()
+
+    local price = listing.asking or listing.deal
+    local ok, success, err = pcall(function()
+        return MarketAction:InvokeServer("meetup", listing.id)
+    end)
+
+    if ok and success then
+        print(("[autobuy] BOUGHT %s (%s) for %s"):format(tostring(listing.title), tostring(listing.id), tostring(price)))
+        return true
+    else
+        warn(("[autobuy] FAILED to buy %s (mungkin keduluan player lain): %s")
+            :format(tostring(listing.id), tostring(err or success)))
+        return false
+    end
+end
+
+MarketPush.OnClientEvent:Connect(function(push)
+    if push.kind == "state" then
+        state.listings = push.listings or state.listings
+        state.cash = push.cash or state.cash
+    elseif push.kind == "listings" then
+        state.listings = push.listings or state.listings
+    elseif push.kind == "mine" then
+        state.cash = push.cash or state.cash
+    end
+end)
+
+local function initialFetch()
+    for _ = 1, 10 do
+        local ok, data = pcall(function()
+            return MarketFetch:InvokeServer()
+        end)
+        if ok and data then
+            state.listings = data.listings or state.listings
+            state.cash = data.cash or state.cash
+            dprint(("initial fetch ok. listings=%d cash=%d"):format(#state.listings, state.cash))
+            return true
+        end
+        task.wait(1)
+    end
+    warn("[autobuy] initial fetch FAILED after 10 tries")
+    return false
+end
+
+-- ===== SPAWN + MASUK MOBIL =====
+
+local function fetchGarageState()
+    local ok, s = pcall(function()
+        return MarketFetch:InvokeServer()
+    end)
+    if not ok or type(s) ~= "table" then
+        warn("[spawn_and_enter] MarketFetch gagal: " .. tostring(s))
+        return nil
+    end
+    return s
+end
+
+local function scoreOfListing(ride)
+    local rarityAttr = ride.spec or ride.rar or ride.tier
+    local modsId = RarityModule.build(ride.resale or 0)
+    local bestId = RarityModule.best(rarityAttr, modsId) or rarityAttr or "common"
+    return RarityModule.rank(bestId)
+end
+
+local function pickBestRide(gState)
+    local mine = gState.mine
+    if type(mine) ~= "table" or #mine == 0 then
+        warn("[spawn_and_enter] state.mine kosong")
+        return nil
+    end
+
+    local bestRide, bestScore = nil, -1
+    for _, ride in ipairs(mine) do
+        local ok, score = pcall(scoreOfListing, ride)
+        if ok and score > bestScore then
+            bestScore = score
+            bestRide = ride
+        end
+    end
+    return bestRide
+end
+
+local function spawnRide(rideId)
+    local ok, err = pcall(function()
+        return MarketAction:InvokeServer("garageSpawn", rideId, nil)
+    end)
+    if not ok then
+        warn("[spawn_and_enter] spawn gagal: " .. tostring(err))
+        return false
+    end
+    return true
+end
+
+local function waitForMyVehicle(rideId, timeout)
+    local startTime = os.clock()
+
+    while os.clock() - startTime < timeout do
+        for _, model in ipairs(VehiclesFolder:GetChildren()) do
+            if model:IsA("Model") then
+                local ok, canDrive = pcall(VehicleKeys.canDrive, LocalPlayer, model)
+                if ok and canDrive then
+                    local matchesId = rideId ~= nil and model:GetAttribute("VehicleId") == rideId
+                    local matchesOwner = model:GetAttribute("DriverUserId") == LocalPlayer.UserId
+
+                    if matchesId or (rideId == nil and matchesOwner) then
+                        local hasBasePart = model:FindFirstChildWhichIsA("BasePart", true) ~= nil
+                        if hasBasePart then
+                            return model
+                        end
+                        pcall(function()
+                            LocalPlayer:RequestStreamAroundAsync(model:GetPivot().Position, 10)
+                        end)
+                    end
+                end
+            end
+        end
+        task.wait(0.5)
+    end
+
+    return nil
+end
+
+local function findDrivePrompt(model)
+    for _, inst in ipairs(model:GetDescendants()) do
+        if inst:IsA("ProximityPrompt") then
+            local parent = inst.Parent
+            if (parent and parent.Name == "DrivePrompt") or inst:GetAttribute("AnyLevelEntry") then
+                return inst
+            end
+        end
+    end
+    return nil
+end
+
+-- teleport langsung ke deket prompt
+local function teleportToPosition(targetPos)
+    local character = LocalPlayer.Character or LocalPlayer.CharacterAdded:Wait()
+    local hrp = character:WaitForChild("HumanoidRootPart")
+
+    hrp.AssemblyLinearVelocity = Vector3.zero
+    hrp.CFrame = CFrame.new(targetPos + Vector3.new(0, 3, 0))
+    task.wait(0.3)
+end
+
+local function triggerPrompt(prompt)
+    if not prompt or not prompt.Parent then
+        warn("[spawn_and_enter] prompt invalid")
+        return false
+    end
+    pcall(function() prompt:InputHoldBegin() end)
+    task.wait(math.max(prompt.HoldDuration, 0) + 0.1)
+    pcall(function() prompt:InputHoldEnd() end)
+    return true
+end
+
+local function spawnAndEnterBestRide()
+    local gState = fetchGarageState()
+    if not gState then return end
+
+    local bestRide = pickBestRide(gState)
+    if not bestRide then
+        warn("[spawn_and_enter] nggak ada ride valid")
+        return
+    end
+
+    print("[spawn_and_enter] spawning: " .. tostring(bestRide.title) .. " (id=" .. tostring(bestRide.id) .. ")")
+    if not spawnRide(bestRide.id) then return end
+
+    print("[spawn_and_enter] nunggu mobil fully loaded...")
+    local vehicleModel = waitForMyVehicle(bestRide.id, SPAWN_WAIT_TIMEOUT)
+    if not vehicleModel then
+        warn("[spawn_and_enter] timeout nunggu mobil")
+        return
+    end
+    print("[spawn_and_enter] mobil ketemu: " .. vehicleModel.Name)
+
+    local prompt = findDrivePrompt(vehicleModel)
+    if not prompt then
+        warn("[spawn_and_enter] drive prompt nggak ketemu di " .. vehicleModel.Name)
+        return
+    end
+
+    local anchor = prompt.Parent
+    local targetPos
+    if anchor:IsA("Attachment") then
+        targetPos = anchor.WorldPosition
+    elseif anchor:IsA("BasePart") then
+        targetPos = anchor.Position
+    else
+        targetPos = vehicleModel:GetPivot().Position
+    end
+
+    print("[spawn_and_enter] teleport ke prompt...")
+    teleportToPosition(targetPos)
+
+    print("[spawn_and_enter] trigger masuk...")
+    if triggerPrompt(prompt) then
+        print("[spawn_and_enter] selesai, masuk ke " .. vehicleModel.Name)
+    end
+end
+
+-- ===== FOLLOW GPS ROUTE (NavBus.routePoints) =====
+
+local RunService = game:GetService("RunService")
+local NavBus = require(
+    LocalPlayer:WaitForChild("PlayerScripts"):WaitForChild("Flipbook"):WaitForChild("NavBus")
+)
+
+local SEAT_WAIT    = 5                -- detik nunggu duduk di mobil
+local ROUTE_WAIT   = 15               -- detik nunggu route muncul
+local MAX_TIME     = 600              -- batas total nyetir (detik)
+local SPEED        = 70               -- stud/detik maksimal
+local MIN_SPEED    = 15               -- stud/detik pas deket tujuan
+local MIN_SPEED_K  = 0.35             -- faktor kecepatan minimum pas belok tajam
+local TURN_RATE    = math.rad(80)     -- derajat/detik buat muter mobil
+local LOOKAHEAD    = 30               -- stud ke depan di polyline route
+local ARRIVE_DIST  = 20               -- stud dari titik akhir = berhenti
+local EXIT_TIMEOUT = 5                -- detik maksimal nyoba keluar mobil
+
+local function flat(v)
+    return Vector3.new(v.X, 0, v.Z)
+end
+
+-- titik target: proyeksi posisi ke polyline route, lalu maju LOOKAHEAD stud
+local function pickTarget(pts, pos)
+    local p = flat(pos)
+    local bestD, bestI, bestT = math.huge, 1, 0
+
+    for i = 1, #pts - 1 do
+        local a, b = flat(pts[i]), flat(pts[i + 1])
+        local ab = b - a
+        local len2 = ab:Dot(ab)
+        local t = len2 > 0.01 and math.clamp((p - a):Dot(ab) / len2, 0, 1) or 0
+        local d = (p - (a + ab * t)).Magnitude
+        if d < bestD then
+            bestD, bestI, bestT = d, i, t
+        end
+    end
+
+    local a, b = flat(pts[bestI]), flat(pts[bestI + 1])
+    local cur = a + (b - a) * bestT
+    local remain = LOOKAHEAD
+    local i = bestI
+
+    while true do
+        local nxt = flat(pts[i + 1])
+        local seg = (nxt - cur).Magnitude
+        if remain <= seg then
+            return cur + (nxt - cur).Unit * remain
+        end
+        remain = remain - seg
+        cur = nxt
+        i = i + 1
+        if i >= #pts then
+            return cur
+        end
+    end
+end
+
+-- exit: sama kayak tombol EXIT di game (requestExit -> humanoid.Sit = false)
+-- game cuma ngizinin kalau mobil udah berhenti (speed <= 0.35), jadi velocity ditahan nol & di-retry
+local function exitCar(hum, root)
+    local t0 = os.clock()
+    while hum.SeatPart and os.clock() - t0 < EXIT_TIMEOUT do
+        pcall(function()
+            local v = root.AssemblyLinearVelocity
+            root.AssemblyLinearVelocity = Vector3.new(0, v.Y, 0)
+        end)
+        task.wait(0.15)
+        hum.Sit = false
+        task.wait(0.15)
+    end
+    if hum.SeatPart then
+        warn("[follow_route] gagal keluar mobil")
+    else
+        print("[follow_route] keluar mobil")
+    end
+end
+
+local function followRoute()
+    -- tunggu duduk di mobil
+    local character = LocalPlayer.Character or LocalPlayer.CharacterAdded:Wait()
+    local hum = character:WaitForChild("Humanoid")
+    local t0 = os.clock()
+    while not hum.SeatPart and os.clock() - t0 < SEAT_WAIT do
+        task.wait(0.2)
+    end
+    local seat = hum.SeatPart
+    if not seat then
+        warn("[follow_route] nggak lagi duduk di mobil")
+        return
+    end
+    local root = seat.AssemblyRootPart or seat
+
+    -- tunggu route dari GPS
+    t0 = os.clock()
+    local pts = NavBus.routePoints()
+    while not (pts and #pts >= 2) and os.clock() - t0 < ROUTE_WAIT do
+        task.wait(0.5)
+        pts = NavBus.routePoints()
+    end
+    if not (pts and #pts >= 2) then
+        warn("[follow_route] route GPS nggak muncul, set route dulu")
+        return
+    end
+    print(("[follow_route] mulai, %d titik route"):format(#pts))
+
+    -- route terakhir yang valid; dipake terus kalau game nge-clear route pas deket tujuan
+    local lastRoute = pts
+    local routeLost = false
+
+    local conn, done, arrived = nil, false, false
+    local started = os.clock()
+
+    local function finish(reason)
+        if done then return end
+        done = true
+        conn:Disconnect()
+        pcall(function()
+            local v = root.AssemblyLinearVelocity
+            root.AssemblyLinearVelocity = Vector3.new(0, v.Y, 0)
+        end)
+        print("[follow_route] " .. reason)
+    end
+
+    conn = RunService.Heartbeat:Connect(function(dt)
+        local route = NavBus.routePoints()
+        if route and #route >= 2 then
+            lastRoute = route
+        else
+            route = lastRoute
+            if not routeLost then
+                routeLost = true
+                print("[follow_route] route di-clear game, lanjut pake route terakhir")
+            end
+        end
+
+        if hum.SeatPart ~= seat or not seat.Parent then
+            finish("keluar dari mobil")
+            return
+        end
+        if os.clock() - started > MAX_TIME then
+            finish("timeout")
+            return
+        end
+
+        local pos = root.Position
+        local distEnd = (flat(route[#route]) - flat(pos)).Magnitude
+        if distEnd <= ARRIVE_DIST then
+            arrived = true
+            finish("sampai tujuan")
+            return
+        end
+
+        local dir = flat(pickTarget(route, pos) - pos)
+        if dir.Magnitude < 0.1 then return end
+        dir = dir.Unit
+
+        -- arah depan = LookVector DriveSeat (konvensi VehicleSeat)
+        local fwd = flat(seat.CFrame.LookVector)
+        if fwd.Magnitude < 0.1 then return end
+        fwd = fwd.Unit
+
+        -- muter yaw ke arah target (pitch/roll dibiarin)
+        local ang = math.atan2(fwd:Cross(dir).Y, fwd:Dot(dir))
+        local step = math.clamp(ang, -TURN_RATE * dt, TURN_RATE * dt)
+        local cf = root.CFrame
+        root.CFrame = CFrame.new(cf.Position) * CFrame.Angles(0, step, 0) * cf.Rotation
+
+        -- kecepatan: pelan pas belok tajam & pas deket tujuan
+        local speed = SPEED * math.clamp(1 - math.abs(ang) / math.rad(90), MIN_SPEED_K, 1)
+        speed = math.min(speed, math.max(distEnd * 1.2, MIN_SPEED))
+
+        local look = flat(seat.CFrame.LookVector).Unit
+        local vy = root.AssemblyLinearVelocity.Y
+        root.AssemblyLinearVelocity = Vector3.new(look.X * speed, vy, look.Z * speed)
+    end)
+
+    while not done do
+        task.wait(0.2)
+    end
+
+    if arrived then
+        exitCar(hum, root)
+    end
+end
+
+-- ===== MAIN: beli sekali, spawn+masuk, ikutin route, exit =====
+
+initialFetch()
+
+local best = pickBestListing()
+if best then
+    local bought = tryBuy(best)
+    if bought then
+        spawnAndEnterBestRide()
+        followRoute()
+    end
+else
+    warn("[autobuy] nggak ada listing yang cocok dibeli")
+end
