@@ -1,0 +1,1041 @@
+--------------------------------------------------------------------
+-- flip_full_flow.lua
+-- Gabungan: autobuy -> spawn -> enter -> follow GPS -> exit -> inspect
+-- STATE MACHINE eksplisit: tiap tahap cuma boleh mulai kalau tahap
+-- sebelumnya udah CONFIRMED selesai (bukan cuma "kayaknya udah").
+--------------------------------------------------------------------
+
+local Players = game:GetService("Players")
+local ReplicatedStorage = game:GetService("ReplicatedStorage")
+local RunService = game:GetService("RunService")
+
+local LocalPlayer = Players.LocalPlayer
+
+local Flipbook = ReplicatedStorage:WaitForChild("Flipbook")
+local Remotes = Flipbook:WaitForChild("Remotes")
+local MarketFetch = Remotes:WaitForChild("MarketFetch")
+local MarketAction = Remotes:WaitForChild("MarketAction")
+local MarketPush = Remotes:WaitForChild("MarketPush")
+local Fees = require(Flipbook:WaitForChild("Fees"))
+local RarityModule = require(Flipbook:WaitForChild("Rarity"))
+local VehicleKeys = require(Flipbook:WaitForChild("VehicleKeys"))
+local NavBus = require(
+	LocalPlayer:WaitForChild("PlayerScripts"):WaitForChild("Flipbook"):WaitForChild("NavBus")
+)
+
+local VehiclesFolder = workspace:WaitForChild("Vehicles")
+local PlayerGui = LocalPlayer:WaitForChild("PlayerGui")
+
+--------------------------------------------------------------------
+-- CONFIG
+--------------------------------------------------------------------
+
+local CONFIG = {
+	-- buy
+	minMargin = 0.25,
+	attemptCooldown = 5,
+	-- spawn/enter
+	spawnWaitTimeout = 15,
+	-- drive
+	seatWait = 5,
+	routeWait = 15,
+	maxDriveTime = 600,
+	speed = 70,
+	minSpeed = 15,
+	minSpeedFactor = 0.35,
+	turnRate = math.rad(80),
+	lookahead = 30,
+	arriveDist = 20,
+	exitTimeout = 5,
+	-- inspect
+	inspectMinDelay = 1.0,
+	inspectMaxDelay = 2.0,
+	inspectDismissDelay = 0.3,
+	waitForDotsTimeout = 10,
+	perCheckTimeout = 10,
+	settleDelay = 0.5,
+	maxActivationDistance = 10,
+	inspectMaxRounds = 20,
+}
+
+local DEBUG = true
+
+--------------------------------------------------------------------
+-- STATE MACHINE
+--------------------------------------------------------------------
+-- Tiap state transition HARUS lewat setState(), nggak ada state yang
+-- di-assume dari luar. Ini nyegah race condition kayak: follow-route
+-- mulai jalan sebelum enter-car beneran confirmed selesai (hum.SeatPart
+-- keisi), atau inspect mulai sebelum exitCar beneran confirmed keluar.
+
+local STATES = {
+	IDLE = "IDLE",
+	BUYING = "BUYING",
+	SPAWNING = "SPAWNING",
+	ENTERING = "ENTERING",
+	DRIVING = "DRIVING",
+	EXITING = "EXITING",
+	INSPECTING = "INSPECTING",
+	BUYING_CONFIRM = "BUYING_CONFIRM",
+	DONE = "DONE",
+	FAILED = "FAILED",
+}
+
+local flow = {
+	state = STATES.IDLE,
+	failReason = nil,
+}
+
+local function dprint(...)
+	if DEBUG then
+		print("[flip_flow]", ...)
+	end
+end
+
+-- satu-satunya cara ganti state. Nolak transisi yang nggak valid biar
+-- ketauan kalau ada logic bug yang nyoba lompat state.
+local VALID_TRANSITIONS = {
+	[STATES.IDLE] = { [STATES.BUYING] = true },
+	[STATES.BUYING] = { [STATES.SPAWNING] = true, [STATES.FAILED] = true },
+	[STATES.SPAWNING] = { [STATES.ENTERING] = true, [STATES.FAILED] = true },
+	[STATES.ENTERING] = { [STATES.DRIVING] = true, [STATES.FAILED] = true },
+	[STATES.DRIVING] = { [STATES.EXITING] = true, [STATES.FAILED] = true },
+	[STATES.EXITING] = { [STATES.INSPECTING] = true, [STATES.FAILED] = true },
+	[STATES.INSPECTING] = { [STATES.BUYING_CONFIRM] = true, [STATES.FAILED] = true },
+	[STATES.BUYING_CONFIRM] = { [STATES.DONE] = true, [STATES.FAILED] = true },
+}
+
+local function setState(newState, reason)
+	local allowed = VALID_TRANSITIONS[flow.state]
+	if not allowed or not allowed[newState] then
+		warn(("[flip_flow] INVALID TRANSITION %s -> %s, diblokir"):format(flow.state, newState))
+		return false
+	end
+	dprint(("state: %s -> %s%s"):format(flow.state, newState, reason and (" (" .. reason .. ")") or ""))
+	flow.state = newState
+	if newState == STATES.FAILED then
+		flow.failReason = reason
+	end
+	return true
+end
+
+--------------------------------------------------------------------
+-- STAGE 1: AUTO-BUY
+--------------------------------------------------------------------
+
+local buyState = {
+	listings = {},
+	cash = 0,
+}
+
+local recentAttempts = {}
+
+local function estimateValue(listing)
+	if listing.comps and #listing.comps > 0 then
+		local sum = 0
+		for _, comp in ipairs(listing.comps) do
+			sum = sum + (comp.price or 0)
+		end
+		return sum / #listing.comps
+	elseif listing.estLo and listing.estHi then
+		return (listing.estLo + listing.estHi) / 2
+	end
+	return nil
+end
+
+local function isGoodDeal(price, estValue, minMargin)
+	minMargin = minMargin or CONFIG.minMargin
+	if not estValue or not price then
+		return false
+	end
+	local netValue = Fees.net(estValue)
+	local profit = netValue - price
+	return price * minMargin <= profit
+end
+
+local function wasRecentlyAttempted(listingId)
+	local lastAttempt = recentAttempts[listingId]
+	return lastAttempt and (os.clock() - lastAttempt) < CONFIG.attemptCooldown
+end
+
+local function pickBestListing()
+	local best, bestPrice = nil, nil
+
+	for _, listing in ipairs(buyState.listings) do
+		if not listing.isProperty and not listing.isBusiness and not listing.isPart then
+			local price = listing.asking or listing.deal
+			local affordable = price and price <= buyState.cash
+			local eligible = not listing.own
+				and not listing.pending
+				and not listing.hot
+				and not wasRecentlyAttempted(listing.id)
+			local estValue = estimateValue(listing)
+			local good = eligible and isGoodDeal(price, estValue, CONFIG.minMargin)
+
+			if affordable and good then
+				if not best or price > bestPrice then
+					best = listing
+					bestPrice = price
+				end
+			end
+		end
+	end
+
+	return best
+end
+
+local function tryBuy(listing)
+	recentAttempts[listing.id] = os.clock()
+
+	local price = listing.asking or listing.deal
+	local ok, success, err = pcall(function()
+		return MarketAction:InvokeServer("meetup", listing.id)
+	end)
+
+	if ok and success then
+		dprint(("BOUGHT %s (%s) for %s"):format(tostring(listing.title), tostring(listing.id), tostring(price)))
+		return true
+	end
+
+	warn(("FAILED buy %s: %s"):format(tostring(listing.id), tostring(err or success)))
+	return false
+end
+
+MarketPush.OnClientEvent:Connect(function(push)
+	if push.kind == "state" then
+		buyState.listings = push.listings or buyState.listings
+		buyState.cash = push.cash or buyState.cash
+	elseif push.kind == "listings" then
+		buyState.listings = push.listings or buyState.listings
+	elseif push.kind == "mine" then
+		buyState.cash = push.cash or buyState.cash
+	end
+end)
+
+local function initialFetch()
+	for _ = 1, 10 do
+		local ok, data = pcall(function()
+			return MarketFetch:InvokeServer()
+		end)
+		if ok and data then
+			buyState.listings = data.listings or buyState.listings
+			buyState.cash = data.cash or buyState.cash
+			return true
+		end
+		task.wait(1)
+	end
+	return false
+end
+
+-- return value: listing yang KEBELI (sudah dikonfirmasi lewat tryBuy
+-- return true), bukan cuma "ketemu listing bagus". Ini penting karena
+-- stage SPAWNING butuh tau ride mana yang BENERAN jadi punya kita.
+local function runBuyStage()
+	setState(STATES.BUYING)
+
+	if not initialFetch() then
+		setState(STATES.FAILED, "initial fetch gagal")
+		return nil
+	end
+
+	local best = pickBestListing()
+	if not best then
+		setState(STATES.FAILED, "nggak ada listing yang cocok")
+		return nil
+	end
+
+	if not tryBuy(best) then
+		setState(STATES.FAILED, "tryBuy gagal")
+		return nil
+	end
+
+	return best
+end
+
+--------------------------------------------------------------------
+-- STAGE 2: SPAWN + ENTER
+--------------------------------------------------------------------
+
+local function fetchGarageState()
+	local ok, s = pcall(function()
+		return MarketFetch:InvokeServer()
+	end)
+	if not ok or type(s) ~= "table" then
+		warn("[spawn] MarketFetch gagal: " .. tostring(s))
+		return nil
+	end
+	return s
+end
+
+local function scoreOfListing(ride)
+	local rarityAttr = ride.spec or ride.rar or ride.tier
+	local modsId = RarityModule.build(ride.resale or 0)
+	local bestId = RarityModule.best(rarityAttr, modsId) or rarityAttr or "common"
+	return RarityModule.rank(bestId)
+end
+
+local function pickBestRide(gState)
+	local mine = gState.mine
+	if type(mine) ~= "table" or #mine == 0 then
+		return nil
+	end
+
+	local bestRide, bestScore = nil, -1
+	for _, ride in ipairs(mine) do
+		local ok, score = pcall(scoreOfListing, ride)
+		if ok and score > bestScore then
+			bestScore = score
+			bestRide = ride
+		end
+	end
+	return bestRide
+end
+
+local function spawnRide(rideId)
+	local ok, err = pcall(function()
+		return MarketAction:InvokeServer("garageSpawn", rideId, nil)
+	end)
+	if not ok then
+		warn("[spawn] spawn gagal: " .. tostring(err))
+		return false
+	end
+	return true
+end
+
+-- CONFIRM: model harus match rideId ATAU owner, DAN punya BasePart
+-- yang kebuka (udah fully streamed in). Ini syarat eksplisit biar
+-- stage ENTERING nggak mulai teleport ke model yang masih kosong.
+local function waitForMyVehicle(rideId, timeout)
+	local startTime = os.clock()
+
+	while os.clock() - startTime < timeout do
+		for _, model in ipairs(VehiclesFolder:GetChildren()) do
+			if model:IsA("Model") then
+				local ok, canDrive = pcall(VehicleKeys.canDrive, LocalPlayer, model)
+				if ok and canDrive then
+					local matchesId = rideId ~= nil and model:GetAttribute("VehicleId") == rideId
+					local matchesOwner = model:GetAttribute("DriverUserId") == LocalPlayer.UserId
+
+					if matchesId or (rideId == nil and matchesOwner) then
+						local hasBasePart = model:FindFirstChildWhichIsA("BasePart", true) ~= nil
+						if hasBasePart then
+							return model
+						end
+						pcall(function()
+							LocalPlayer:RequestStreamAroundAsync(model:GetPivot().Position, 10)
+						end)
+					end
+				end
+			end
+		end
+		task.wait(0.5)
+	end
+
+	return nil
+end
+
+local function findDrivePrompt(model)
+	for _, inst in ipairs(model:GetDescendants()) do
+		if inst:IsA("ProximityPrompt") then
+			local parent = inst.Parent
+			if (parent and parent.Name == "DrivePrompt") or inst:GetAttribute("AnyLevelEntry") then
+				return inst
+			end
+		end
+	end
+	return nil
+end
+
+local function teleportToWorldPos(targetPos, yOffset)
+	local character = LocalPlayer.Character or LocalPlayer.CharacterAdded:Wait()
+	local hrp = character:WaitForChild("HumanoidRootPart")
+
+	hrp.AssemblyLinearVelocity = Vector3.zero
+	hrp.CFrame = CFrame.new(targetPos + Vector3.new(0, yOffset, 0))
+	task.wait(CONFIG.settleDelay)
+	return hrp
+end
+
+local function triggerPrompt(prompt)
+	if not prompt or not prompt.Parent then
+		return false
+	end
+	pcall(function() prompt:InputHoldBegin() end)
+	task.wait(math.max(prompt.HoldDuration, 0) + 0.1)
+	pcall(function() prompt:InputHoldEnd() end)
+	return true
+end
+
+local function promptAnchorPos(prompt, fallbackModel)
+	local anchor = prompt.Parent
+	if anchor:IsA("Attachment") then
+		return anchor.WorldPosition
+	elseif anchor:IsA("BasePart") then
+		return anchor.Position
+	end
+	return fallbackModel:GetPivot().Position
+end
+
+-- CONFIRM masuk kendaraan = hum.SeatPart beneran keisi seat yang bener,
+-- bukan cuma "udah manggil triggerPrompt tanpa error". Dicek eksplisit
+-- dengan timeout pendek, baru dianggap ENTERING selesai.
+local function confirmSeated(expectedSeatParent, timeout)
+	local character = LocalPlayer.Character
+	if not character then
+		return false
+	end
+	local hum = character:FindFirstChildWhichIsA("Humanoid")
+	if not hum then
+		return false
+	end
+
+	local t0 = os.clock()
+	while os.clock() - t0 < timeout do
+		if hum.SeatPart and hum.SeatPart:IsDescendantOf(expectedSeatParent) then
+			return true, hum, hum.SeatPart
+		end
+		task.wait(0.2)
+	end
+	return false
+end
+
+-- return: ok, humanoid, seat, rootPart
+local function runSpawnAndEnterStage(boughtListing)
+	setState(STATES.SPAWNING)
+
+	local gState = fetchGarageState()
+	if not gState then
+		setState(STATES.FAILED, "fetchGarageState gagal")
+		return false
+	end
+
+	local bestRide = pickBestRide(gState)
+	if not bestRide then
+		setState(STATES.FAILED, "nggak ada ride valid di garage")
+		return false
+	end
+
+	if not spawnRide(bestRide.id) then
+		setState(STATES.FAILED, "spawnRide gagal")
+		return false
+	end
+
+	local vehicleModel = waitForMyVehicle(bestRide.id, CONFIG.spawnWaitTimeout)
+	if not vehicleModel then
+		setState(STATES.FAILED, "timeout nunggu vehicle model")
+		return false
+	end
+
+	local prompt = findDrivePrompt(vehicleModel)
+	if not prompt then
+		setState(STATES.FAILED, "drive prompt nggak ketemu")
+		return false
+	end
+
+	setState(STATES.ENTERING)
+
+	local targetPos = promptAnchorPos(prompt, vehicleModel)
+	teleportToWorldPos(targetPos, 3)
+	triggerPrompt(prompt)
+
+	local ok, hum, seat = confirmSeated(vehicleModel, 3)
+	if not ok then
+		-- retry sekali: kadang prompt nggak fire pas pertama
+		teleportToWorldPos(targetPos, 3)
+		triggerPrompt(prompt)
+		ok, hum, seat = confirmSeated(vehicleModel, 3)
+	end
+
+	if not ok then
+		setState(STATES.FAILED, "gagal confirm duduk di kendaraan")
+		return false
+	end
+
+	local root = seat.AssemblyRootPart or seat
+	return true, hum, seat, root
+end
+
+--------------------------------------------------------------------
+-- STAGE 3: FOLLOW GPS ROUTE + EXIT
+--------------------------------------------------------------------
+
+local function flat(v)
+	return Vector3.new(v.X, 0, v.Z)
+end
+
+local function pickTarget(pts, pos)
+	local p = flat(pos)
+	local bestD, bestI, bestT = math.huge, 1, 0
+
+	for i = 1, #pts - 1 do
+		local a, b = flat(pts[i]), flat(pts[i + 1])
+		local ab = b - a
+		local len2 = ab:Dot(ab)
+		local t = len2 > 0.01 and math.clamp((p - a):Dot(ab) / len2, 0, 1) or 0
+		local d = (p - (a + ab * t)).Magnitude
+		if d < bestD then
+			bestD, bestI, bestT = d, i, t
+		end
+	end
+
+	local a, b = flat(pts[bestI]), flat(pts[bestI + 1])
+	local cur = a + (b - a) * bestT
+	local remain = CONFIG.lookahead
+	local i = bestI
+
+	while true do
+		local nxt = flat(pts[i + 1])
+		local seg = (nxt - cur).Magnitude
+		if remain <= seg then
+			return cur + (nxt - cur).Unit * remain
+		end
+		remain = remain - seg
+		cur = nxt
+		i = i + 1
+		if i >= #pts then
+			return cur
+		end
+	end
+end
+
+-- CONFIRM keluar = hum.SeatPart beneran nil, di-poll eksplisit sampai
+-- timeout, bukan cuma "udah set hum.Sit = false sekali".
+local function exitCar(hum, root)
+	local t0 = os.clock()
+	while hum.SeatPart and os.clock() - t0 < CONFIG.exitTimeout do
+		pcall(function()
+			local v = root.AssemblyLinearVelocity
+			root.AssemblyLinearVelocity = Vector3.new(0, v.Y, 0)
+		end)
+		task.wait(0.15)
+		hum.Sit = false
+		task.wait(0.15)
+	end
+	return hum.SeatPart == nil
+end
+
+-- return: true kalau sampai tujuan DAN confirmed keluar mobil
+local function runDriveAndExitStage(hum, seat, root)
+	setState(STATES.DRIVING)
+
+	local t0 = os.clock()
+	while not hum.SeatPart and os.clock() - t0 < CONFIG.seatWait do
+		task.wait(0.2)
+	end
+	if not hum.SeatPart then
+		setState(STATES.FAILED, "SeatPart kosong sebelum drive mulai")
+		return false
+	end
+
+	t0 = os.clock()
+	local pts = NavBus.routePoints()
+	while not (pts and #pts >= 2) and os.clock() - t0 < CONFIG.routeWait do
+		task.wait(0.5)
+		pts = NavBus.routePoints()
+	end
+	if not (pts and #pts >= 2) then
+		setState(STATES.FAILED, "route GPS nggak muncul")
+		return false
+	end
+
+	local lastRoute = pts
+	local routeLost = false
+	local conn, done, arrived = nil, false, false
+	local started = os.clock()
+
+	local function finish(reason)
+		if done then
+			return
+		end
+		done = true
+		if conn then
+			conn:Disconnect()
+		end
+		pcall(function()
+			local v = root.AssemblyLinearVelocity
+			root.AssemblyLinearVelocity = Vector3.new(0, v.Y, 0)
+		end)
+		dprint("[drive] " .. reason)
+	end
+
+	conn = RunService.Heartbeat:Connect(function(dt)
+		local route = NavBus.routePoints()
+		if route and #route >= 2 then
+			lastRoute = route
+		else
+			route = lastRoute
+			if not routeLost then
+				routeLost = true
+				dprint("[drive] route di-clear game, lanjut pake route terakhir")
+			end
+		end
+
+		if hum.SeatPart ~= seat or not seat.Parent then
+			finish("keluar dari mobil (nggak terduga)")
+			return
+		end
+		if os.clock() - started > CONFIG.maxDriveTime then
+			finish("timeout drive")
+			return
+		end
+
+		local pos = root.Position
+		local distEnd = (flat(route[#route]) - flat(pos)).Magnitude
+		if distEnd <= CONFIG.arriveDist then
+			arrived = true
+			finish("sampai tujuan")
+			return
+		end
+
+		local dir = flat(pickTarget(route, pos) - pos)
+		if dir.Magnitude < 0.1 then
+			return
+		end
+		dir = dir.Unit
+
+		local fwd = flat(seat.CFrame.LookVector)
+		if fwd.Magnitude < 0.1 then
+			return
+		end
+		fwd = fwd.Unit
+
+		local ang = math.atan2(fwd:Cross(dir).Y, fwd:Dot(dir))
+		local step = math.clamp(ang, -CONFIG.turnRate * dt, CONFIG.turnRate * dt)
+		local cf = root.CFrame
+		root.CFrame = CFrame.new(cf.Position) * CFrame.Angles(0, step, 0) * cf.Rotation
+
+		local speed = CONFIG.speed * math.clamp(1 - math.abs(ang) / math.rad(90), CONFIG.minSpeedFactor, 1)
+		speed = math.min(speed, math.max(distEnd * 1.2, CONFIG.minSpeed))
+
+		local look = flat(seat.CFrame.LookVector).Unit
+		local vy = root.AssemblyLinearVelocity.Y
+		root.AssemblyLinearVelocity = Vector3.new(look.X * speed, vy, look.Z * speed)
+	end)
+
+	while not done do
+		task.wait(0.2)
+	end
+
+	if not arrived then
+		setState(STATES.FAILED, "drive berhenti sebelum sampai tujuan")
+		return false
+	end
+
+	setState(STATES.EXITING)
+
+	if not exitCar(hum, root) then
+		setState(STATES.FAILED, "gagal confirm keluar mobil")
+		return false
+	end
+
+	return true
+end
+
+--------------------------------------------------------------------
+-- STAGE 4: AUTO-INSPECT
+--------------------------------------------------------------------
+
+local function wrapGamesModule()
+	local InspectClient = LocalPlayer.PlayerScripts:WaitForChild("Flipbook"):WaitForChild("InspectClient")
+	local Games = InspectClient:WaitForChild("Games")
+	local GamesModule = require(Games)
+	local CHECK_TYPES = { "tire", "engine", "oil", "under", "paint", "interior", "battery", "survey" }
+
+	for _, checkType in ipairs(CHECK_TYPES) do
+		local orig = GamesModule[checkType]
+		if type(orig) == "function" then
+			GamesModule[checkType] = function(params, ...)
+				if params and type(params.done) == "function" then
+					task.spawn(function()
+						local d = CONFIG.inspectMinDelay
+							+ math.random() * (CONFIG.inspectMaxDelay - CONFIG.inspectMinDelay)
+						task.wait(d)
+						pcall(params.done)
+					end)
+				end
+				return orig(params, ...)
+			end
+		end
+	end
+end
+
+local function setupAutoDismiss()
+	local function tryDismiss(screenGui)
+		task.delay(CONFIG.inspectDismissDelay, function()
+			if not screenGui.Enabled then
+				return
+			end
+			for _, child in ipairs(screenGui:GetDescendants()) do
+				if child:IsA("TextButton") and child.Text == "Got it" then
+					pcall(function() child:Activate() end)
+					return
+				end
+			end
+		end)
+	end
+
+	local InspectGame = PlayerGui:WaitForChild("InspectGame")
+	InspectGame:GetPropertyChangedSignal("Enabled"):Connect(function()
+		if InspectGame.Enabled then
+			tryDismiss(InspectGame)
+		end
+	end)
+end
+
+local function getInspectFolder()
+	return workspace:FindFirstChild("InspectDots")
+end
+
+local function getPromptWorldPosition(prompt)
+	local anchor = prompt.Parent
+	if not anchor then
+		return nil
+	end
+	if anchor:IsA("Attachment") then
+		return anchor.WorldPosition
+	elseif anchor:IsA("BasePart") then
+		return anchor.Position
+	elseif anchor:IsA("Model") then
+		return anchor:GetPivot().Position
+	end
+	return nil
+end
+
+local function collectPrompts()
+	local folder = getInspectFolder()
+	if not folder then
+		return {}
+	end
+	local prompts = {}
+	for _, inst in ipairs(folder:GetDescendants()) do
+		if inst:IsA("ProximityPrompt") and inst.Name == "InspectPrompt" and inst.Parent then
+			prompts[#prompts + 1] = inst
+		end
+	end
+	return prompts
+end
+
+-- CONFIRM posisi: dicek ulang SETELAH teleport, bukan diasumsiin
+-- langsung bener. Retry sekali kalau physics/gravity nggeser posisi.
+local function teleportToInspectPrompt(prompt)
+	local targetPos = getPromptWorldPosition(prompt)
+	if not targetPos then
+		return false
+	end
+
+	local hrp = teleportToWorldPos(targetPos, 0.5)
+
+	local dist = (hrp.Position - targetPos).Magnitude
+	local maxDist = prompt.MaxActivationDistance or CONFIG.maxActivationDistance
+	if dist > maxDist then
+		dprint(string.format("masih kejauhan: %.1f studs (max %.1f), retry", dist, maxDist))
+		hrp = teleportToWorldPos(targetPos, 0.5)
+	end
+
+	return true
+end
+
+local function triggerAndWaitUntilDone(prompt)
+	if not (prompt and prompt.Parent) then
+		return false
+	end
+
+	local t0 = os.clock()
+	while not prompt.Enabled and os.clock() - t0 < 3 do
+		task.wait(0.1)
+	end
+	if not prompt.Enabled then
+		dprint("prompt nggak pernah Enabled, skip")
+		return false
+	end
+
+	pcall(function() prompt:InputHoldBegin() end)
+	task.wait(math.max(prompt.HoldDuration, 0) + 0.1)
+	pcall(function() prompt:InputHoldEnd() end)
+
+	local tStart = os.clock()
+	while os.clock() - tStart < CONFIG.perCheckTimeout do
+		task.wait(0.2)
+		if not prompt.Parent then
+			dprint("prompt udah di-cleanup, anggap selesai")
+			return true
+		end
+	end
+
+	dprint("timeout nunggu check selesai")
+	return false
+end
+
+-- ASK FOR LESS -- ikut logic game persis (InspectClient.pointOut /
+-- refreshPoint): BUKAN klik semua finding minus satu-satu. Game cuma
+-- izinin SATU target per invoke: finding dengan result.value PALING
+-- NEGATIF di antara yang result.pointable == true. Abis sukses,
+-- pointable finding itu di-set false otomatis (nggak bisa di-ask
+-- lagi), jadi kita ulang pencarian best-finding sampai ketemu
+-- atLimit=true (stop total) atau udah nggak ada yang pointable.
+--
+-- Dikonfirmasi via decomp: remote RemoteFunction-nya bernama "InspectFn"
+-- (dipanggil InvokeServer("point", checkId, ticket)), dan "InspectPush"
+-- adalah RemoteEvent yang ngirim data listing (termasuk checks+result)
+-- ke client. listing object asli InspectClient itu local upvalue
+-- (nggak exposed), jadi kita BANGUN REPLIKA sendiri dari InspectPush
+-- alih-alih nyolek internal state module lain -- lebih aman & stabil
+-- ke update game.
+local INSPECT_FN_REMOTE_NAME = "InspectFn"
+local INSPECT_PUSH_REMOTE_NAME = "InspectPush"
+
+local inspectListingState = nil -- direplikasi dari InspectPush
+
+local function hookInspectPush()
+	local push = Remotes:FindFirstChild(INSPECT_PUSH_REMOTE_NAME)
+	if not push or not push:IsA("RemoteEvent") then
+		warn("[ask_for_less] remote '" .. INSPECT_PUSH_REMOTE_NAME .. "' nggak ketemu/salah tipe")
+		return
+	end
+	push.OnClientEvent:Connect(function(data)
+		if type(data) == "table" and data.checks then
+			inspectListingState = data
+		end
+	end)
+end
+
+local function findBestPointableCheck(listing)
+	if not listing or listing.helping then
+		return nil
+	end
+	local lowestValue = 0
+	local best = nil
+	for _, check in ipairs(listing.checks or {}) do
+		local result = check.result
+		if result and result.pointable and result.value < lowestValue then
+			lowestValue = result.value
+			best = check
+		end
+	end
+	return best
+end
+
+-- Return: jumlah ask-for-less yang berhasil dilakukan.
+local function askForLessUntilDone()
+	local remote = Remotes:FindFirstChild(INSPECT_FN_REMOTE_NAME)
+	if not remote or not remote:IsA("RemoteFunction") then
+		warn("[ask_for_less] remote '" .. INSPECT_FN_REMOTE_NAME .. "' nggak ketemu/salah tipe, skip")
+		return 0
+	end
+
+	if not inspectListingState then
+		dprint("[ask_for_less] belum ada data listing dari InspectPush, skip")
+		return 0
+	end
+
+	local successCount = 0
+	local busy = false
+
+	while true do
+		local listing = inspectListingState
+		local check = findBestPointableCheck(listing)
+		if not check then
+			dprint("[ask_for_less] nggak ada finding pointable lagi, selesai")
+			break
+		end
+
+		if busy then
+			task.wait(0.2)
+			continue
+		end
+
+		busy = true
+		local ok, result = pcall(function()
+			return remote:InvokeServer("point", check.id, listing.ticket)
+		end)
+		busy = false
+
+		if not ok or not result or result.error then
+			dprint("[ask_for_less] gagal/ditolak buat check " .. tostring(check.id) .. ": " .. tostring(result))
+			break
+		end
+
+		-- CONFIRM: tandai pointable = false persis seperti yang game lakuin,
+		-- biar findBestPointableCheck di iterasi berikutnya nggak milih ulang.
+		-- (InspectPush berikutnya dari server juga bakal nimpa ini dengan
+		-- state resmi, replika ini cuma buat nyegah double-invoke sebelum
+		-- push itu nyampe.)
+		check.result.pointable = false
+		successCount = successCount + 1
+		dprint(("[ask_for_less] check %s -> off %s"):format(tostring(check.id), tostring(result.off)))
+
+		if result.atLimit then
+			dprint("[ask_for_less] atLimit tercapai, semua finding non-pointable, stop")
+			for _, c in ipairs(listing.checks or {}) do
+				if c.result then
+					c.result.pointable = false
+				end
+			end
+			break
+		end
+
+		task.wait(0.3)
+	end
+
+	return successCount
+end
+
+local function runInspectStage()
+	setState(STATES.INSPECTING)
+
+	wrapGamesModule()
+	setupAutoDismiss()
+	hookInspectPush()
+
+	local t0 = os.clock()
+	local folder
+	while os.clock() - t0 < CONFIG.waitForDotsTimeout do
+		folder = getInspectFolder()
+		if folder and #folder:GetChildren() > 0 then
+			break
+		end
+		task.wait(0.3)
+	end
+	if not folder then
+		setState(STATES.FAILED, "InspectDots folder nggak muncul")
+		return false
+	end
+
+	local processed = {}
+
+	for round = 1, CONFIG.inspectMaxRounds do
+		local prompts = collectPrompts()
+		local target = nil
+		for _, p in ipairs(prompts) do
+			if not processed[p] then
+				target = p
+				break
+			end
+		end
+
+		if not target then
+			dprint("semua check udah diproses, selesai")
+			break
+		end
+
+		processed[target] = true
+		dprint("round " .. round .. ": " .. target:GetFullName())
+
+		if teleportToInspectPrompt(target) then
+			triggerAndWaitUntilDone(target)
+		else
+			dprint("gagal teleport, skip prompt ini")
+		end
+
+		task.wait(0.3)
+	end
+
+	-- semua check udah dipencet -> result tiap finding udah keisi.
+	-- Baru sekarang ask-for-less relevan (butuh result.value/pointable).
+	askForLessUntilDone()
+
+	setState(STATES.BUYING_CONFIRM)
+	return true
+end
+
+--------------------------------------------------------------------
+-- STAGE 5: CONFIRM BUY (BuyPrompt)
+-- Ditemukan via recon: ProximityPrompt bernama "BuyPrompt" di bawah
+-- HumanoidRootPart model NPC seller. Prompt ini PER-BUYER -- tiap NPC
+-- bisa punya beberapa BuyPrompt buat pembeli beda-beda, jadi wajib
+-- filter via attribute BuyerUserId biar nggak salah trigger punya
+-- orang lain.
+--------------------------------------------------------------------
+
+-- CONFIRM: cari BuyPrompt yang attribute BuyerUserId-nya match kita,
+-- dalam radius tertentu dari posisi pencarian. Nggak asal ambil
+-- BuyPrompt pertama yang ketemu di workspace.
+local function findMyBuyPrompt(maxDist, searchPos)
+	maxDist = maxDist or 90
+	for _, model in ipairs(workspace:GetChildren()) do
+		if model:IsA("Model") then
+			local hrp = model:FindFirstChild("HumanoidRootPart")
+			local prompt = hrp and hrp:FindFirstChild("BuyPrompt")
+			if prompt
+				and prompt:GetAttribute("BuyerUserId") == LocalPlayer.UserId
+				and (hrp.Position - searchPos).Magnitude < maxDist
+			then
+				return prompt, hrp
+			end
+		end
+	end
+	return nil
+end
+
+local function runBuyConfirmStage()
+	setState(STATES.BUYING_CONFIRM)
+
+	local character = LocalPlayer.Character or LocalPlayer.CharacterAdded:Wait()
+	local myHrp = character:WaitForChild("HumanoidRootPart")
+
+	local t0 = os.clock()
+	local prompt, sellerHrp
+	while os.clock() - t0 < CONFIG.waitForDotsTimeout do
+		prompt, sellerHrp = findMyBuyPrompt(90, myHrp.Position)
+		if prompt then
+			break
+		end
+		task.wait(0.3)
+	end
+
+	if not prompt then
+		setState(STATES.FAILED, "BuyPrompt nggak ketemu dalam radius/timeout")
+		return false
+	end
+
+	teleportToWorldPos(sellerHrp.Position, 3)
+
+	if not triggerPrompt(prompt) then
+		setState(STATES.FAILED, "gagal trigger BuyPrompt")
+		return false
+	end
+
+	setState(STATES.DONE)
+	return true
+end
+
+--------------------------------------------------------------------
+-- MAIN: jalanin tiap stage secara berurutan, berhenti total di
+-- stage pertama yang gagal (flow.state == FAILED).
+--------------------------------------------------------------------
+
+local function main()
+	local bought = runBuyStage()
+	if flow.state == STATES.FAILED then
+		warn("[flip_flow] GAGAL di BUYING: " .. tostring(flow.failReason))
+		return
+	end
+
+	local ok, hum, seat, root = runSpawnAndEnterStage(bought)
+	if not ok then
+		warn("[flip_flow] GAGAL: " .. tostring(flow.failReason))
+		return
+	end
+
+	ok = runDriveAndExitStage(hum, seat, root)
+	if not ok then
+		warn("[flip_flow] GAGAL: " .. tostring(flow.failReason))
+		return
+	end
+
+	ok = runInspectStage()
+	if not ok then
+		warn("[flip_flow] GAGAL: " .. tostring(flow.failReason))
+		return
+	end
+
+	runBuyConfirmStage()
+
+	if flow.state == STATES.DONE then
+		dprint("FLOW SELESAI TOTAL")
+	else
+		warn("[flip_flow] GAGAL di BUYING_CONFIRM: " .. tostring(flow.failReason))
+	end
+end
+
+main()
