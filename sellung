@@ -1,60 +1,8 @@
 --------------------------------------------------------------------
--- auto_sell.lua
--- Standalone module: jual ride dari garage lewat listing, termasuk
--- varian hot-ride (harus di-drive dulu buat "shake cops" sebelum bisa
--- dipublish), varian delivery (harus anter fisik ride ke buyer), dan
--- auto-accept offer yang masuk.
---
--- Dipisah dari flip_full_flow.lua karena sell punya alur sendiri yang
--- nggak nyambung sama buy/drive/inspect -- lebih gampang di-reason
--- dan di-maintain kalau berdiri sendiri.
---
--- SCOPE: CUMA direct-accept. Counter-offer (respond action="counter")
--- sengaja belum diimplementasi -- begitu ketemu offer open, langsung
--- accept.
---
--- DELIVERY (CONFIRMED runtime 2026-12-19 via screenshot user): kalau
--- card offer yang di-accept punya field `delivery`
--- ({trailer, spotName, bonus, why}), SERVER OTOMATIS set NavBus
--- destination abis accept sukses -- arrow GPS ke buyer muncul sendiri,
--- SAMA PERSIS kayak arrow pas drive-to-dealer waktu beli. Nggak perlu
--- trigger/remote manual apapun buat mulai nav-nya. Jadi abis accept:
--- spawn ride yang DIJUAL (pakai rideId yang sama, BUKAN pickBestRide),
--- masuk, lalu follow NavBus.routePoints() reused dari drive-loop utama
--- (flip_full_flow STAGE 3) sampai sampai tujuan.
---
--- FIX 2026-12-19 (decompile MarketApp.lua + DealsPage.lua):
--- field "threads" yang dicari di hasil MarketFetch:InvokeServer()
--- TIDAK PERNAH ADA DI SITU -- itu cuma balikin snapshot state
--- (listings/cash/mine/parts/shop). "threads" itu in-memory cache yang
--- di-build CLIENT SENDIRI dari listen event MarketPush kind=="deal"
--- (lihat MarketApp.lua: function onDeal(p334, p335) -> p334.threads).
--- Versi lama sellRide() nungguin fetchThreads() yang manggil
--- MarketFetch -> SELALU dapet threads=nil -> bot nggak pernah nemu
--- offer buat di-accept walau offer-nya beneran ada di UI.
---
--- SOLUSI: subscribe MarketPush.OnClientEvent sendiri, build cache
--- threadsCache[] dari tiap event kind=="deal" (logic sama persis
--- kayak onDeal() asli di MarketApp.lua), baru dari situ cari offer
--- open (card.type=="offer") buat listingId yang lagi dijual.
---
--- CONFIRMED action accept yang bener (dari DealsPage.lua tombol
--- "Accept"): MarketAction:InvokeServer("respond", listingId, buyerId,
--- {action="accept"}) -- ini assumption lama yang BENAR, bukan bug.
---
--- FIX 2026-12-19 (b): varian delivery "trailer" (card.delivery.trailer
--- == true) butuh flow fisik naikin ride ke trailer sendiri + strap +
--- drive trailer -- field strap/hitch belum confirmed via recon, dan
--- flow-nya terlalu kompleks buat sekarang. Daripada macet nungguin,
--- offer jenis ini di-AUTO-DECLINE begitu ketemu, biar listing tetap
--- kebuka buat offer lain yang lebih simpel (direct-accept / delivery
--- non-trailer).
---
--- Pemakaian:
---   local AutoSell = require(path.to.auto_sell)
---   local ok, price, unsellable = AutoSell.sellRide(rideId, resaleValue)
---   -- atau loop otomatis cari 1 ride nganggur dari garage & jual:
---   AutoSell.sellOneRideFromGarage()
+-- flip_full_flow.lua
+-- Gabungan: autobuy -> spawn -> enter -> follow GPS -> exit -> inspect
+-- STATE MACHINE eksplisit: tiap tahap cuma boleh mulai kalau tahap
+-- sebelumnya udah CONFIRMED selesai (bukan cuma "kayaknya udah").
 --------------------------------------------------------------------
 
 local Players = game:GetService("Players")
@@ -67,57 +15,332 @@ local Flipbook = ReplicatedStorage:WaitForChild("Flipbook")
 local Remotes = Flipbook:WaitForChild("Remotes")
 local MarketFetch = Remotes:WaitForChild("MarketFetch")
 local MarketAction = Remotes:WaitForChild("MarketAction")
+local MarketPush = Remotes:WaitForChild("MarketPush")
+local Fees = require(Flipbook:WaitForChild("Fees"))
+local RarityModule = require(Flipbook:WaitForChild("Rarity"))
 local VehicleKeys = require(Flipbook:WaitForChild("VehicleKeys"))
 local NavBus = require(
 	LocalPlayer:WaitForChild("PlayerScripts"):WaitForChild("Flipbook"):WaitForChild("NavBus")
 )
 
 local VehiclesFolder = workspace:WaitForChild("Vehicles")
+local PlayerGui = LocalPlayer:WaitForChild("PlayerGui")
+
+--------------------------------------------------------------------
+-- CONFIG
+--------------------------------------------------------------------
 
 local CONFIG = {
+	-- buy
+	minMargin = 0.25,
+	attemptCooldown = 5,
+	-- spawn/enter
 	spawnWaitTimeout = 15,
-	settleDelay = 0.5,
-	maxWaitForOffer = 600,   -- nunggu offer masuk abis publish
-	shakeCopsTimeout = 180,
-	-- delivery drive (nilai sama kayak STAGE 3 drive-loop di flip_full_flow)
-	maxDeliveryDriveTime = 600,  -- timeout drive ke spot buyer
+	-- drive
+	seatWait = 5,
 	routeWait = 15,
-	arriveDist = 20,
-	lookahead = 30,
-	turnRate = math.rad(80),
+	maxDriveTime = 600,
 	speed = 70,
 	minSpeed = 15,
 	minSpeedFactor = 0.35,
+	turnRate = math.rad(80),
+	lookahead = 30,
+	arriveDist = 20,
 	exitTimeout = 5,
+	-- inspect
+	inspectMinDelay = 1.0,
+	inspectMaxDelay = 2.0,
+	inspectDismissDelay = 0.3,
+	waitForDotsTimeout = 10,
+	perCheckTimeout = 10,
+	settleDelay = 0.5,
+	maxActivationDistance = 10,
+	inspectMaxRounds = 20,
+	-- sell (too-hot escape)
+	shakeCopsTimeout = 180,
 }
 
 local DEBUG = true
 
+--------------------------------------------------------------------
+-- STATE MACHINE
+--------------------------------------------------------------------
+-- Tiap state transition HARUS lewat setState(), nggak ada state yang
+-- di-assume dari luar. Ini nyegah race condition kayak: follow-route
+-- mulai jalan sebelum enter-car beneran confirmed selesai (hum.SeatPart
+-- keisi), atau inspect mulai sebelum exitCar beneran confirmed keluar.
+
+local STATES = {
+	IDLE = "IDLE",
+	BUYING = "BUYING",
+	SPAWNING = "SPAWNING",
+	ENTERING = "ENTERING",
+	DRIVING = "DRIVING",
+	EXITING = "EXITING",
+	INSPECTING = "INSPECTING",
+	BUYING_CONFIRM = "BUYING_CONFIRM",
+	AUTO_SELLING = "AUTO_SELLING",
+	-- delivery sub-flow (STAGE 6b) -- BARU step 1-3 doang (spawn -> enter
+	-- -> ikutin path), belum ada dropoff/confirm. JANGAN ditambah state
+	-- lain di sini sebelum dikonfirmasi lanjut.
+	DELIVERY_SPAWNING = "DELIVERY_SPAWNING",
+	DELIVERY_ENTERING = "DELIVERY_ENTERING",
+	DELIVERY_DRIVING = "DELIVERY_DRIVING",
+	DONE = "DONE",
+	FAILED = "FAILED",
+}
+
+local flow = {
+	state = STATES.IDLE,
+	failReason = nil,
+}
+
 local function dprint(...)
 	if DEBUG then
-		print("[auto_sell]", ...)
+		print("[flip_flow]", ...)
 	end
 end
 
-local AutoSell = {}
+-- satu-satunya cara ganti state. Nolak transisi yang nggak valid biar
+-- ketauan kalau ada logic bug yang nyoba lompat state.
+local VALID_TRANSITIONS = {
+	[STATES.IDLE] = { [STATES.BUYING] = true },
+	[STATES.BUYING] = { [STATES.SPAWNING] = true, [STATES.FAILED] = true, [STATES.AUTO_SELLING] = true },
+	[STATES.SPAWNING] = { [STATES.ENTERING] = true, [STATES.FAILED] = true },
+	[STATES.ENTERING] = { [STATES.DRIVING] = true, [STATES.FAILED] = true },
+	[STATES.DRIVING] = { [STATES.EXITING] = true, [STATES.FAILED] = true },
+	[STATES.EXITING] = { [STATES.INSPECTING] = true, [STATES.FAILED] = true },
+	[STATES.INSPECTING] = { [STATES.BUYING_CONFIRM] = true, [STATES.FAILED] = true },
+	[STATES.BUYING_CONFIRM] = { [STATES.DONE] = true, [STATES.FAILED] = true },
+	[STATES.AUTO_SELLING] = { [STATES.DONE] = true, [STATES.FAILED] = true, [STATES.DELIVERY_SPAWNING] = true },
+	-- delivery sub-flow: spawn -> enter -> drive, berhenti di FAILED
+	-- begitu sampai tujuan (dropoff/confirm belum diimplementasi)
+	[STATES.DELIVERY_SPAWNING] = { [STATES.DELIVERY_ENTERING] = true, [STATES.FAILED] = true },
+	[STATES.DELIVERY_ENTERING] = { [STATES.DELIVERY_DRIVING] = true, [STATES.FAILED] = true },
+	[STATES.DELIVERY_DRIVING] = { [STATES.FAILED] = true },
+	-- IDLE -> BUYING dipakai ulang tiap siklus loop (lihat main()), jadi
+	-- DONE/FAILED harus bisa balik ke BUYING buat siklus berikutnya.
+	[STATES.DONE] = { [STATES.BUYING] = true },
+	[STATES.FAILED] = { [STATES.BUYING] = true, [STATES.AUTO_SELLING] = true },
+}
+
+local function setState(newState, reason)
+	local allowed = VALID_TRANSITIONS[flow.state]
+	if not allowed or not allowed[newState] then
+		warn(("[flip_flow] INVALID TRANSITION %s -> %s, diblokir"):format(flow.state, newState))
+		return false
+	end
+	dprint(("state: %s -> %s%s"):format(flow.state, newState, reason and (" (" .. reason .. ")") or ""))
+	flow.state = newState
+	if newState == STATES.FAILED then
+		flow.failReason = reason
+	end
+	return true
+end
 
 --------------------------------------------------------------------
--- helpers: spawn + masuk kendaraan (dipakai cuma buat escape hot-ride)
+-- STAGE 1: AUTO-BUY
 --------------------------------------------------------------------
+
+local buyState = {
+	listings = {},
+	cash = 0,
+}
+
+local recentAttempts = {}
+
+local function estimateValue(listing)
+	if listing.comps and #listing.comps > 0 then
+		local sum = 0
+		for _, comp in ipairs(listing.comps) do
+			sum = sum + (comp.price or 0)
+		end
+		return sum / #listing.comps
+	elseif listing.estLo and listing.estHi then
+		return (listing.estLo + listing.estHi) / 2
+	end
+	return nil
+end
+
+local function isGoodDeal(price, estValue, minMargin)
+	minMargin = minMargin or CONFIG.minMargin
+	if not estValue or not price then
+		return false
+	end
+	local netValue = Fees.net(estValue)
+	local profit = netValue - price
+	return price * minMargin <= profit
+end
+
+local function wasRecentlyAttempted(listingId)
+	local lastAttempt = recentAttempts[listingId]
+	return lastAttempt and (os.clock() - lastAttempt) < CONFIG.attemptCooldown
+end
+
+local function pickBestListing()
+	local best, bestPrice = nil, nil
+
+	for _, listing in ipairs(buyState.listings) do
+		if not listing.isProperty and not listing.isBusiness and not listing.isPart then
+			local price = listing.asking or listing.deal
+			local affordable = price and price <= buyState.cash
+			local eligible = not listing.own
+				and not listing.pending
+				and not listing.hot
+				and not wasRecentlyAttempted(listing.id)
+			local estValue = estimateValue(listing)
+			local good = eligible and isGoodDeal(price, estValue, CONFIG.minMargin)
+
+			if affordable and good then
+				if not best or price > bestPrice then
+					best = listing
+					bestPrice = price
+				end
+			end
+		end
+	end
+
+	return best
+end
+
+-- return: ok, errMessage (errMessage diisi kalau ok==false, dipakai
+-- caller buat deteksi kondisi spesifik kayak garage penuh)
+local function tryBuy(listing)
+	recentAttempts[listing.id] = os.clock()
+
+	local price = listing.asking or listing.deal
+	local ok, success, err = pcall(function()
+		return MarketAction:InvokeServer("meetup", listing.id)
+	end)
+
+	if ok and success then
+		dprint(("BOUGHT %s (%s) for %s"):format(tostring(listing.title), tostring(listing.id), tostring(price)))
+		return true
+	end
+
+	local errMsg = tostring(err or success)
+	warn(("FAILED buy %s: %s"):format(tostring(listing.id), errMsg))
+	return false, errMsg
+end
+
+-- deteksi garage penuh dari pesan error server (case-insensitive,
+-- cek beberapa frasa umum krn redaksi exact belum di-confirm decompile)
+local function isGarageFullError(errMsg)
+	if type(errMsg) ~= "string" then
+		return false
+	end
+	local lower = errMsg:lower()
+	return lower:find("garage", 1, true) and (lower:find("full", 1, true) or lower:find("room", 1, true))
+		or lower:find("no space", 1, true)
+		or lower:find("out of space", 1, true)
+end
+
+MarketPush.OnClientEvent:Connect(function(push)
+	if push.kind == "state" then
+		buyState.listings = push.listings or buyState.listings
+		buyState.cash = push.cash or buyState.cash
+	elseif push.kind == "listings" then
+		buyState.listings = push.listings or buyState.listings
+	elseif push.kind == "mine" then
+		buyState.cash = push.cash or buyState.cash
+	end
+end)
+
+local function initialFetch()
+	for _ = 1, 10 do
+		local ok, data = pcall(function()
+			return MarketFetch:InvokeServer()
+		end)
+		if ok and data then
+			buyState.listings = data.listings or buyState.listings
+			buyState.cash = data.cash or buyState.cash
+			return true
+		end
+		task.wait(1)
+	end
+	return false
+end
+
+-- return: listing (kalau sukses beli) ATAU nil, garageFull (true kalau
+-- gagalnya spesifik karena garage penuh -- caller pakai ini buat switch
+-- ke mode sell, bukan dianggap FAILED permanen)
+local function runBuyStage()
+	setState(STATES.BUYING)
+
+	if not initialFetch() then
+		setState(STATES.FAILED, "initial fetch gagal")
+		return nil, false
+	end
+
+	local best = pickBestListing()
+	if not best then
+		setState(STATES.FAILED, "nggak ada listing yang cocok")
+		return nil, false
+	end
+
+	local ok, errMsg = tryBuy(best)
+	if not ok then
+		local garageFull = isGarageFullError(errMsg)
+		setState(STATES.FAILED, garageFull and "garage penuh" or "tryBuy gagal")
+		return nil, garageFull
+	end
+
+	return best, false
+end
+
+--------------------------------------------------------------------
+-- STAGE 2: SPAWN + ENTER
+--------------------------------------------------------------------
+
+local function fetchGarageState()
+	local ok, s = pcall(function()
+		return MarketFetch:InvokeServer()
+	end)
+	if not ok or type(s) ~= "table" then
+		warn("[spawn] MarketFetch gagal: " .. tostring(s))
+		return nil
+	end
+	return s
+end
+
+local function scoreOfListing(ride)
+	local rarityAttr = ride.spec or ride.rar or ride.tier
+	local modsId = RarityModule.build(ride.resale or 0)
+	local bestId = RarityModule.best(rarityAttr, modsId) or rarityAttr or "common"
+	return RarityModule.rank(bestId)
+end
+
+local function pickBestRide(gState)
+	local mine = gState.mine
+	if type(mine) ~= "table" or #mine == 0 then
+		return nil
+	end
+
+	local bestRide, bestScore = nil, -1
+	for _, ride in ipairs(mine) do
+		local ok, score = pcall(scoreOfListing, ride)
+		if ok and score > bestScore then
+			bestScore = score
+			bestRide = ride
+		end
+	end
+	return bestRide
+end
 
 local function spawnRide(rideId)
 	local ok, err = pcall(function()
 		return MarketAction:InvokeServer("garageSpawn", rideId, nil)
 	end)
 	if not ok then
-		warn("[auto_sell] spawn gagal: " .. tostring(err))
+		warn("[spawn] spawn gagal: " .. tostring(err))
 		return false
 	end
 	return true
 end
 
 -- CONFIRM: model harus match rideId ATAU owner, DAN punya BasePart
--- yang kebuka (udah fully streamed in).
+-- yang kebuka (udah fully streamed in). Ini syarat eksplisit biar
+-- stage ENTERING nggak mulai teleport ke model yang masih kosong.
 local function waitForMyVehicle(rideId, timeout)
 	local startTime = os.clock()
 
@@ -189,6 +412,9 @@ local function promptAnchorPos(prompt, fallbackModel)
 	return fallbackModel:GetPivot().Position
 end
 
+-- CONFIRM masuk kendaraan = hum.SeatPart beneran keisi seat yang bener,
+-- bukan cuma "udah manggil triggerPrompt tanpa error". Dicek eksplisit
+-- dengan timeout pendek, baru dianggap ENTERING selesai.
 local function confirmSeated(expectedSeatParent, timeout)
 	local character = LocalPlayer.Character
 	if not character then
@@ -209,273 +435,40 @@ local function confirmSeated(expectedSeatParent, timeout)
 	return false
 end
 
---------------------------------------------------------------------
--- garage state
---------------------------------------------------------------------
+-- return: ok, humanoid, seat, rootPart
+local function runSpawnAndEnterStage(boughtListing)
+	setState(STATES.SPAWNING)
 
-local function fetchGarageState()
-	local ok, s = pcall(function()
-		return MarketFetch:InvokeServer()
-	end)
-	if not ok or type(s) ~= "table" then
-		warn("[auto_sell] MarketFetch gagal: " .. tostring(s))
-		return nil
-	end
-	return s
-end
-
---------------------------------------------------------------------
--- threads cache (CONFIRMED: TIDAK datang dari MarketFetch, harus
--- di-build sendiri dari event MarketPush kind=="deal" -- lihat note
--- FIX 2026-12-19 di header file ini)
---------------------------------------------------------------------
-
-local threadsCache = {}
-
-local function onDealPush(payload)
-	local t = threadsCache[payload.thread]
-	if not t then
-		t = {
-			role = payload.role,
-			listingId = payload.listingId,
-			buyerId = payload.buyerId,
-			messages = {},
-		}
-		threadsCache[payload.thread] = t
-	end
-	t.buyerId = payload.buyerId or t.buyerId
-
-	local card = payload.card
-	if card then
-		-- deal baru nutup semua open message lama di thread ini,
-		-- persis sama kayak onDeal() asli di MarketApp.lua
-		for _, msg in ipairs(t.messages) do
-			msg.open = false
-		end
-	end
-
-	local isOpenType = card and (card.type == "offer" or card.type == "counter" or card.type == "deal")
-	table.insert(t.messages, { card = card, open = isOpenType, t = os.time() })
-end
-
-local MarketPush = Remotes:WaitForChild("MarketPush")
-MarketPush.OnClientEvent:Connect(function(payload)
-	if type(payload) == "table" and payload.kind == "deal" then
-		onDealPush(payload)
-	end
-end)
-
---------------------------------------------------------------------
--- publish
---------------------------------------------------------------------
-
--- bulatin harga ala GarageScreen: step $10/$100/$250/$500 tergantung besaran
-local function roundSellPrice(amount)
-	local step = amount < 1000 and 10
-		or amount < 10000 and 100
-		or amount < 30000 and 250
-		or 500
-	return math.max(step, math.floor(amount / step + 0.5) * step)
-end
-
-local function isHotErrorMsg(msg)
-	if type(msg) ~= "string" then
-		return false
-	end
-	local lower = msg:lower()
-	return lower:find("hot", 1, true) and lower:find("sheriff", 1, true)
-end
-
--- CONFIRMED runtime: server nolak publish starter ride dengan pesan
--- "Your starter ride stays with you: it can't be sold" -- ini
--- PERMANEN, bukan kondisi sementara kayak hot.
-local function isUnsellableErrorMsg(msg)
-	if type(msg) ~= "string" then
-		return false
-	end
-	local lower = msg:lower()
-	return lower:find("can't be sold", 1, true) or lower:find("cant be sold", 1, true)
-		or (lower:find("starter", 1, true) and lower:find("stays with you", 1, true))
-end
-
-local function tryPublishOnce(rideId, resaleValue)
-	local price = roundSellPrice(resaleValue or 1)
-	local ok, success, err = pcall(function()
-		return MarketAction:InvokeServer("publish", rideId, price, "")
-	end)
-	if ok and success then
-		return true, price
-	end
-	local errMsg = tostring(err or success)
-	return false, errMsg, isHotErrorMsg(errMsg), isUnsellableErrorMsg(errMsg)
-end
-
--- CFrame teleport ke langit/radius random -- gerakan "shake cops" tiap
--- iterasi retry publish, nggak pakai pathfinding/navmesh sama sekali.
-local function shakeCopsSimple(root)
-	local randomOffset = Vector3.new(
-		(math.random() - 0.5) * 400,
-		150 + math.random() * 100,
-		(math.random() - 0.5) * 400
-	)
-	root.CFrame = CFrame.new(root.Position + randomOffset)
-	root.AssemblyLinearVelocity = Vector3.zero
-end
-
--- dipanggil HANYA kalau publish pertama ditolak krn hot. Spawn+naik,
--- lalu shake cops + coba publish ulang tiap 2 detik sampai sukses atau
--- timeout.
-local function escapeThenPublish(rideId, resaleValue)
-	if not spawnRide(rideId) then
-		warn("[auto_sell] spawnRide gagal (escape)")
+	local gState = fetchGarageState()
+	if not gState then
+		setState(STATES.FAILED, "fetchGarageState gagal")
 		return false
 	end
 
-	local model = waitForMyVehicle(rideId, CONFIG.spawnWaitTimeout)
-	if not model then
-		warn("[auto_sell] timeout nunggu vehicle model (escape)")
+	local bestRide = pickBestRide(gState)
+	if not bestRide then
+		setState(STATES.FAILED, "nggak ada ride valid di garage")
 		return false
 	end
 
-	local prompt = findDrivePrompt(model)
-	if not prompt then
-		warn("[auto_sell] drive prompt nggak ketemu (escape)")
+	if not spawnRide(bestRide.id) then
+		setState(STATES.FAILED, "spawnRide gagal")
 		return false
 	end
 
-	local targetPos = promptAnchorPos(prompt, model)
-	teleportToWorldPos(targetPos, 3)
-	triggerPrompt(prompt)
-	local ok, hum, seat = confirmSeated(model, 3)
-	if not ok then
-		teleportToWorldPos(targetPos, 3)
-		triggerPrompt(prompt)
-		ok, hum, seat = confirmSeated(model, 3)
-	end
-	if not ok then
-		warn("[auto_sell] gagal confirm duduk (escape)")
-		return false
-	end
-	local root = seat.AssemblyRootPart or seat
-
-	local t0 = os.clock()
-	while os.clock() - t0 < CONFIG.shakeCopsTimeout do
-		local published, priceOrErr, stillHot = tryPublishOnce(rideId, resaleValue)
-		if published then
-			dprint(("ESCAPED, PUBLISHED %s seharga %s"):format(tostring(rideId), tostring(priceOrErr)))
-			return true, priceOrErr
-		end
-		if not stillHot then
-			warn("[auto_sell] publish gagal, bukan karena hot lagi: " .. tostring(priceOrErr))
-			return false
-		end
-		shakeCopsSimple(root)
-		task.wait(2)
-	end
-
-	warn("[auto_sell] timeout escape (" .. CONFIG.shakeCopsTimeout .. "s), masih hot terus")
-	return false
-end
-
--- return: ok, priceOrErr, unsellable (true kalau ride ini PERMANEN
--- nggak bisa dijual -- misal starter ride -- bukan kondisi sementara)
-local function publishListing(rideId, resaleValue)
-	local published, priceOrErr, hot, unsellable = tryPublishOnce(rideId, resaleValue)
-	if published then
-		dprint(("PUBLISHED %s seharga %s"):format(tostring(rideId), tostring(priceOrErr)))
-		return true, priceOrErr, false
-	end
-	if unsellable then
-		warn(("[auto_sell] %s nggak bisa dijual (starter ride / locked): %s"):format(tostring(rideId), tostring(priceOrErr)))
-		return false, priceOrErr, true
-	end
-	if hot then
-		dprint(("[auto_sell] %s lagi hot, escape dulu"):format(tostring(rideId)))
-		local ok, priceOrErr2 = escapeThenPublish(rideId, resaleValue)
-		return ok, priceOrErr2, false
-	end
-	warn(("[auto_sell] FAILED publish %s: %s"):format(tostring(rideId), tostring(priceOrErr)))
-	return false, priceOrErr, false
-end
-
---------------------------------------------------------------------
--- offer / accept / decline
---------------------------------------------------------------------
-
--- cari thread "selling" buat listingId ini, lalu cari message.card
--- type=="offer" yang masih open (belum dijawab). SCOPE: cuma nyari
--- type=="offer" -- kalau buyer re-counter (type=="counter") abis
--- ditolak, ini TIDAK bakal nangkep itu (counter-offer belum
--- diimplementasi, sesuai scope auto-accept-only).
---
--- CONFIRMED (DealsPage.lua refresh()): iterasi pakai pairs() krn
--- threadsCache keyed by threadId (string), bukan array ber-index.
-local function findOpenOfferThread(listingId)
-	for _, thread in pairs(threadsCache) do
-		if thread.role == "selling" and thread.listingId == listingId then
-			for i = #thread.messages, 1, -1 do
-				local msg = thread.messages[i]
-				if msg.open and msg.card and msg.card.type == "offer" then
-					return thread, msg.card
-				end
-			end
-		end
-	end
-	return nil
-end
-
-local function acceptOffer(listingId, buyerId)
-	local ok, success, err = pcall(function()
-		return MarketAction:InvokeServer("respond", listingId, buyerId, { action = "accept" })
-	end)
-	if ok and success then
-		dprint(("ACCEPTED offer listing=%s buyer=%s"):format(tostring(listingId), tostring(buyerId)))
-		return true
-	end
-	warn(("[auto_sell] FAILED accept listing=%s: %s"):format(tostring(listingId), tostring(err or success)))
-	return false
-end
-
--- CONFIRMED action: sama kayak accept, cuma action="decline" (lihat
--- DealsPage.lua tombol "Decline": act("respond", listingId, buyerId,
--- {action="decline"}))
-local function declineOffer(listingId, buyerId)
-	local ok, success, err = pcall(function()
-		return MarketAction:InvokeServer("respond", listingId, buyerId, { action = "decline" })
-	end)
-	if ok and success then
-		dprint(("DECLINED offer listing=%s buyer=%s"):format(tostring(listingId), tostring(buyerId)))
-		return true
-	end
-	warn(("[auto_sell] FAILED decline listing=%s: %s"):format(tostring(listingId), tostring(err or success)))
-	return false
-end
-
---------------------------------------------------------------------
--- delivery: spawn RIDE YANG DIJUAL (bukan pickBestRide -- harus ride
--- spesifik yang sama dengan yang barusan di-accept), masuk, lalu
--- follow NavBus.routePoints() yang server set otomatis abis accept.
---------------------------------------------------------------------
-
--- sama persis pola runSpawnAndEnterStage di flip_full_flow STAGE 2,
--- cuma rideId-nya FIXED (ride yang dijual), bukan hasil pickBestRide.
-local function spawnAndEnterForDelivery(rideId)
-	if not spawnRide(rideId) then
-		warn("[auto_sell] spawnRide gagal (delivery)")
-		return false
-	end
-
-	local vehicleModel = waitForMyVehicle(rideId, CONFIG.spawnWaitTimeout)
+	local vehicleModel = waitForMyVehicle(bestRide.id, CONFIG.spawnWaitTimeout)
 	if not vehicleModel then
-		warn("[auto_sell] timeout nunggu vehicle model (delivery)")
+		setState(STATES.FAILED, "timeout nunggu vehicle model")
 		return false
 	end
 
 	local prompt = findDrivePrompt(vehicleModel)
 	if not prompt then
-		warn("[auto_sell] drive prompt nggak ketemu (delivery)")
+		setState(STATES.FAILED, "drive prompt nggak ketemu")
 		return false
 	end
+
+	setState(STATES.ENTERING)
 
 	local targetPos = promptAnchorPos(prompt, vehicleModel)
 	teleportToWorldPos(targetPos, 3)
@@ -483,19 +476,24 @@ local function spawnAndEnterForDelivery(rideId)
 
 	local ok, hum, seat = confirmSeated(vehicleModel, 3)
 	if not ok then
+		-- retry sekali: kadang prompt nggak fire pas pertama
 		teleportToWorldPos(targetPos, 3)
 		triggerPrompt(prompt)
 		ok, hum, seat = confirmSeated(vehicleModel, 3)
 	end
 
 	if not ok then
-		warn("[auto_sell] gagal confirm duduk di kendaraan (delivery)")
+		setState(STATES.FAILED, "gagal confirm duduk di kendaraan")
 		return false
 	end
 
 	local root = seat.AssemblyRootPart or seat
 	return true, hum, seat, root
 end
+
+--------------------------------------------------------------------
+-- STAGE 3: FOLLOW GPS ROUTE + EXIT
+--------------------------------------------------------------------
 
 local function flat(v)
 	return Vector3.new(v.X, 0, v.Z)
@@ -552,20 +550,27 @@ local function exitCar(hum, root)
 	return hum.SeatPart == nil
 end
 
--- reused drive-loop (identik STAGE 3 di flip_full_flow): follow
--- NavBus.routePoints() -- yang server set OTOMATIS begitu accept
--- sukses buat delivery -- sampai jarak ke titik akhir route <=
--- arriveDist, lalu keluar mobil. return: true kalau sampai & confirmed
--- keluar.
-local function driveToDeliverySpot(hum, seat, root)
+-- return: true kalau sampai tujuan DAN confirmed keluar mobil
+local function runDriveAndExitStage(hum, seat, root)
+	setState(STATES.DRIVING)
+
 	local t0 = os.clock()
+	while not hum.SeatPart and os.clock() - t0 < CONFIG.seatWait do
+		task.wait(0.2)
+	end
+	if not hum.SeatPart then
+		setState(STATES.FAILED, "SeatPart kosong sebelum drive mulai")
+		return false
+	end
+
+	t0 = os.clock()
 	local pts = NavBus.routePoints()
 	while not (pts and #pts >= 2) and os.clock() - t0 < CONFIG.routeWait do
 		task.wait(0.5)
 		pts = NavBus.routePoints()
 	end
 	if not (pts and #pts >= 2) then
-		warn("[auto_sell] route GPS nggak muncul (delivery)")
+		setState(STATES.FAILED, "route GPS nggak muncul")
 		return false
 	end
 
@@ -586,7 +591,7 @@ local function driveToDeliverySpot(hum, seat, root)
 			local v = root.AssemblyLinearVelocity
 			root.AssemblyLinearVelocity = Vector3.new(0, v.Y, 0)
 		end)
-		dprint("[delivery] " .. reason)
+		dprint("[drive] " .. reason)
 	end
 
 	conn = RunService.Heartbeat:Connect(function(dt)
@@ -597,7 +602,7 @@ local function driveToDeliverySpot(hum, seat, root)
 			route = lastRoute
 			if not routeLost then
 				routeLost = true
-				dprint("[delivery] route di-clear game, lanjut pake route terakhir")
+				dprint("[drive] route di-clear game, lanjut pake route terakhir")
 			end
 		end
 
@@ -605,7 +610,7 @@ local function driveToDeliverySpot(hum, seat, root)
 			finish("keluar dari mobil (nggak terduga)")
 			return
 		end
-		if os.clock() - started > CONFIG.maxDeliveryDriveTime then
+		if os.clock() - started > CONFIG.maxDriveTime then
 			finish("timeout drive")
 			return
 		end
@@ -648,42 +653,819 @@ local function driveToDeliverySpot(hum, seat, root)
 	end
 
 	if not arrived then
-		warn("[auto_sell] drive berhenti sebelum sampai tujuan (delivery)")
+		setState(STATES.FAILED, "drive berhenti sebelum sampai tujuan")
 		return false
 	end
 
+	setState(STATES.EXITING)
+
 	if not exitCar(hum, root) then
-		warn("[auto_sell] gagal confirm keluar mobil (delivery)")
+		setState(STATES.FAILED, "gagal confirm keluar mobil")
 		return false
 	end
 
 	return true
 end
 
--- orkestrasi penuh: spawn ride yang dijual, masuk, follow NavBus
--- sampai ke titik buyer, keluar mobil. Dipanggil cuma kalau
--- card.delivery ada isinya abis accept sukses.
-local function runDeliveryToSpot(rideId)
-	local ok, hum, seat, root = spawnAndEnterForDelivery(rideId)
-	if not ok then
+--------------------------------------------------------------------
+-- STAGE 4: AUTO-INSPECT
+--------------------------------------------------------------------
+
+local function wrapGamesModule()
+	local InspectClient = LocalPlayer.PlayerScripts:WaitForChild("Flipbook"):WaitForChild("InspectClient")
+	local Games = InspectClient:WaitForChild("Games")
+	local GamesModule = require(Games)
+	local CHECK_TYPES = { "tire", "engine", "oil", "under", "paint", "interior", "battery", "survey" }
+
+	for _, checkType in ipairs(CHECK_TYPES) do
+		local orig = GamesModule[checkType]
+		if type(orig) == "function" then
+			GamesModule[checkType] = function(params, ...)
+				if params and type(params.done) == "function" then
+					task.spawn(function()
+						local d = CONFIG.inspectMinDelay
+							+ math.random() * (CONFIG.inspectMaxDelay - CONFIG.inspectMinDelay)
+						task.wait(d)
+						pcall(params.done)
+					end)
+				end
+				return orig(params, ...)
+			end
+		end
+	end
+end
+
+local function setupAutoDismiss()
+	local function tryDismiss(screenGui)
+		task.delay(CONFIG.inspectDismissDelay, function()
+			if not screenGui.Enabled then
+				return
+			end
+			for _, child in ipairs(screenGui:GetDescendants()) do
+				if child:IsA("TextButton") and child.Text == "Got it" then
+					pcall(function() child:Activate() end)
+					return
+				end
+			end
+		end)
+	end
+
+	local InspectGame = PlayerGui:WaitForChild("InspectGame")
+	InspectGame:GetPropertyChangedSignal("Enabled"):Connect(function()
+		if InspectGame.Enabled then
+			tryDismiss(InspectGame)
+		end
+	end)
+end
+
+local function getInspectFolder()
+	return workspace:FindFirstChild("InspectDots")
+end
+
+local function getPromptWorldPosition(prompt)
+	local anchor = prompt.Parent
+	if not anchor then
+		return nil
+	end
+	if anchor:IsA("Attachment") then
+		return anchor.WorldPosition
+	elseif anchor:IsA("BasePart") then
+		return anchor.Position
+	elseif anchor:IsA("Model") then
+		return anchor:GetPivot().Position
+	end
+	return nil
+end
+
+local function collectPrompts()
+	local folder = getInspectFolder()
+	if not folder then
+		return {}
+	end
+	local prompts = {}
+	for _, inst in ipairs(folder:GetDescendants()) do
+		if inst:IsA("ProximityPrompt") and inst.Name == "InspectPrompt" and inst.Parent then
+			prompts[#prompts + 1] = inst
+		end
+	end
+	return prompts
+end
+
+-- CONFIRM posisi: dicek ulang SETELAH teleport, bukan diasumsiin
+-- langsung bener. Retry sekali kalau physics/gravity nggeser posisi.
+local function teleportToInspectPrompt(prompt)
+	local targetPos = getPromptWorldPosition(prompt)
+	if not targetPos then
 		return false
 	end
-	return driveToDeliverySpot(hum, seat, root)
+
+	local hrp = teleportToWorldPos(targetPos, 0.5)
+
+	local dist = (hrp.Position - targetPos).Magnitude
+	local maxDist = prompt.MaxActivationDistance or CONFIG.maxActivationDistance
+	if dist > maxDist then
+		dprint(string.format("masih kejauhan: %.1f studs (max %.1f), retry", dist, maxDist))
+		hrp = teleportToWorldPos(targetPos, 0.5)
+	end
+
+	return true
+end
+
+local function triggerAndWaitUntilDone(prompt)
+	if not (prompt and prompt.Parent) then
+		return false
+	end
+
+	local t0 = os.clock()
+	while not prompt.Enabled and os.clock() - t0 < 3 do
+		task.wait(0.1)
+	end
+	if not prompt.Enabled then
+		dprint("prompt nggak pernah Enabled, skip")
+		return false
+	end
+
+	pcall(function() prompt:InputHoldBegin() end)
+	task.wait(math.max(prompt.HoldDuration, 0) + 0.1)
+	pcall(function() prompt:InputHoldEnd() end)
+
+	local tStart = os.clock()
+	while os.clock() - tStart < CONFIG.perCheckTimeout do
+		task.wait(0.2)
+		if not prompt.Parent then
+			dprint("prompt udah di-cleanup, anggap selesai")
+			return true
+		end
+	end
+
+	dprint("timeout nunggu check selesai")
+	return false
+end
+
+-- ASK FOR LESS -- ikut logic game persis (InspectClient.pointOut /
+-- refreshPoint): BUKAN klik semua finding minus satu-satu. Game cuma
+-- izinin SATU target per invoke: finding dengan result.value PALING
+-- NEGATIF di antara yang result.pointable == true. Abis sukses,
+-- pointable finding itu di-set false otomatis (nggak bisa di-ask
+-- lagi), jadi kita ulang pencarian best-finding sampai ketemu
+-- atLimit=true (stop total) atau udah nggak ada yang pointable.
+--
+-- Dikonfirmasi via decomp: remote RemoteFunction-nya bernama "InspectFn"
+-- (dipanggil InvokeServer("point", checkId, ticket)), dan "InspectPush"
+-- adalah RemoteEvent yang ngirim data listing (termasuk checks+result)
+-- ke client. listing object asli InspectClient itu local upvalue
+-- (nggak exposed), jadi kita BANGUN REPLIKA sendiri dari InspectPush
+-- alih-alih nyolek internal state module lain -- lebih aman & stabil
+-- ke update game.
+local INSPECT_FN_REMOTE_NAME = "InspectFn"
+local INSPECT_PUSH_REMOTE_NAME = "InspectPush"
+
+local inspectListingState = nil -- direplikasi dari InspectPush
+
+local function hookInspectPush()
+	local push = Remotes:FindFirstChild(INSPECT_PUSH_REMOTE_NAME)
+	if not push or not push:IsA("RemoteEvent") then
+		warn("[ask_for_less] FATAL: remote '" .. INSPECT_PUSH_REMOTE_NAME .. "' nggak ketemu/salah tipe, ask-for-less nggak akan pernah jalan")
+		return
+	end
+	push.OnClientEvent:Connect(function(data)
+		if type(data) == "table" and data.checks then
+			inspectListingState = data
+			dprint("[ask_for_less] InspectPush diterima, checks=" .. #data.checks)
+		end
+	end)
+end
+
+local function findBestPointableCheck(listing)
+	if not listing or listing.helping then
+		return nil
+	end
+	local lowestValue = 0
+	local best = nil
+	for _, check in ipairs(listing.checks or {}) do
+		local result = check.result
+		if result and result.pointable and result.value < lowestValue then
+			lowestValue = result.value
+			best = check
+		end
+	end
+	return best
+end
+
+-- Return: jumlah ask-for-less yang berhasil dilakukan.
+local function askForLessUntilDone()
+	local remote = Remotes:FindFirstChild(INSPECT_FN_REMOTE_NAME)
+	if not remote or not remote:IsA("RemoteFunction") then
+		warn("[ask_for_less] remote '" .. INSPECT_FN_REMOTE_NAME .. "' nggak ketemu/salah tipe, skip")
+		return 0
+	end
+
+	if not inspectListingState then
+		local t0 = os.clock()
+		while not inspectListingState and os.clock() - t0 < CONFIG.waitForDotsTimeout do
+			task.wait(0.2)
+		end
+	end
+
+	if not inspectListingState then
+		warn("[ask_for_less] TIMEOUT nunggu InspectPush, nggak pernah dapet data listing")
+		return 0
+	end
+
+	local successCount = 0
+	local busy = false
+
+	while true do
+		local listing = inspectListingState
+		local check = findBestPointableCheck(listing)
+		if not check then
+			dprint("[ask_for_less] nggak ada finding pointable lagi, selesai")
+			break
+		end
+
+		if busy then
+			task.wait(0.2)
+			continue
+		end
+
+		busy = true
+		local ok, result = pcall(function()
+			return remote:InvokeServer("point", check.id, listing.ticket)
+		end)
+		busy = false
+
+		if not ok or not result or result.error then
+			dprint("[ask_for_less] gagal/ditolak buat check " .. tostring(check.id) .. ": " .. tostring(result))
+			break
+		end
+
+		-- CONFIRM: tandai pointable = false persis seperti yang game lakuin,
+		-- biar findBestPointableCheck di iterasi berikutnya nggak milih ulang.
+		-- (InspectPush berikutnya dari server juga bakal nimpa ini dengan
+		-- state resmi, replika ini cuma buat nyegah double-invoke sebelum
+		-- push itu nyampe.)
+		check.result.pointable = false
+		successCount = successCount + 1
+		dprint(("[ask_for_less] check %s -> off %s"):format(tostring(check.id), tostring(result.off)))
+
+		if result.atLimit then
+			dprint("[ask_for_less] atLimit tercapai, semua finding non-pointable, stop")
+			for _, c in ipairs(listing.checks or {}) do
+				if c.result then
+					c.result.pointable = false
+				end
+			end
+			break
+		end
+
+		task.wait(0.3)
+	end
+
+	return successCount
+end
+
+local function runInspectStage()
+	setState(STATES.INSPECTING)
+
+	wrapGamesModule()
+	setupAutoDismiss()
+	hookInspectPush()
+
+	local t0 = os.clock()
+	local folder
+	while os.clock() - t0 < CONFIG.waitForDotsTimeout do
+		folder = getInspectFolder()
+		if folder and #folder:GetChildren() > 0 then
+			break
+		end
+		task.wait(0.3)
+	end
+	if not folder then
+		setState(STATES.FAILED, "InspectDots folder nggak muncul")
+		return false
+	end
+
+	local processed = {}
+
+	for round = 1, CONFIG.inspectMaxRounds do
+		local prompts = collectPrompts()
+		local target = nil
+		for _, p in ipairs(prompts) do
+			if not processed[p] then
+				target = p
+				break
+			end
+		end
+
+		if not target then
+			dprint("semua check udah diproses, selesai")
+			break
+		end
+
+		processed[target] = true
+		dprint("round " .. round .. ": " .. target:GetFullName())
+
+		if teleportToInspectPrompt(target) then
+			triggerAndWaitUntilDone(target)
+		else
+			dprint("gagal teleport, skip prompt ini")
+		end
+
+		task.wait(0.3)
+	end
+
+	-- semua check udah dipencet -> result tiap finding udah keisi.
+	-- Baru sekarang ask-for-less relevan (butuh result.value/pointable).
+	askForLessUntilDone()
+
+	setState(STATES.BUYING_CONFIRM)
+	return true
 end
 
 --------------------------------------------------------------------
--- public API
+-- STAGE 5: CONFIRM BUY (BuyPrompt)
+-- Ditemukan via recon: ProximityPrompt bernama "BuyPrompt" di bawah
+-- HumanoidRootPart model NPC seller. Prompt ini PER-BUYER -- tiap NPC
+-- bisa punya beberapa BuyPrompt buat pembeli beda-beda, jadi wajib
+-- filter via attribute BuyerUserId biar nggak salah trigger punya
+-- orang lain.
 --------------------------------------------------------------------
 
--- jual 1 ride: publish listing, tunggu offer masuk, auto-accept.
--- return: ok, soldPrice, unsellable
-function AutoSell.sellRide(rideId, resaleValue)
+-- CONFIRM: cari BuyPrompt yang attribute BuyerUserId-nya match kita,
+-- dalam radius tertentu dari posisi pencarian. Nggak asal ambil
+-- BuyPrompt pertama yang ketemu di workspace.
+local function findMyBuyPrompt(maxDist, searchPos)
+	maxDist = maxDist or 90
+	for _, model in ipairs(workspace:GetChildren()) do
+		if model:IsA("Model") then
+			local hrp = model:FindFirstChild("HumanoidRootPart")
+			local prompt = hrp and hrp:FindFirstChild("BuyPrompt")
+			if prompt
+				and prompt:GetAttribute("BuyerUserId") == LocalPlayer.UserId
+				and (hrp.Position - searchPos).Magnitude < maxDist
+			then
+				return prompt, hrp
+			end
+		end
+	end
+	return nil
+end
+
+-- return: ok, rideId (rideId diteruskan apa adanya dari listing yang
+-- udah di-COD, biar stage SPAWNING_OWNED tau persis ride mana yang
+-- mau di-spawn -- bukan pickBestRide ulang dari seluruh garage).
+local function runBuyConfirmStage(rideId)
+	setState(STATES.BUYING_CONFIRM)
+
+	local character = LocalPlayer.Character or LocalPlayer.CharacterAdded:Wait()
+	local myHrp = character:WaitForChild("HumanoidRootPart")
+
+	local t0 = os.clock()
+	local prompt, sellerHrp
+	while os.clock() - t0 < CONFIG.waitForDotsTimeout do
+		prompt, sellerHrp = findMyBuyPrompt(90, myHrp.Position)
+		if prompt then
+			break
+		end
+		task.wait(0.3)
+	end
+
+	if not prompt then
+		setState(STATES.FAILED, "BuyPrompt nggak ketemu dalam radius/timeout")
+		return false
+	end
+
+	teleportToWorldPos(sellerHrp.Position, 3)
+
+	if not triggerPrompt(prompt) then
+		setState(STATES.FAILED, "gagal trigger BuyPrompt")
+		return false
+	end
+
+	return true, rideId
+end
+
+--------------------------------------------------------------------
+-- STAGE 6: AUTO-SELL (basic "publish" only -- varian delivery/too-hot
+-- dicover via escapeThenPublish. TIDAK butuh spawn+naik kendaraan dulu
+-- buat ride yang LAGI NGGAK hot -- publish() confirmed murni remote
+-- call tanpa syarat fisik. Kalau hot, baru spawn+naik+escape dipicu.
+--
+-- Dikonfirmasi via decomp DealsPage.lua:
+--   - app.threads[]: {role, listingId, buyerId, messages[], unread, peer}
+--   - message.card: {type, amount, delivery, ...}; type "offer" = tawaran
+--     masuk yang masih OPEN (message.open == true) dan BELUM dijawab.
+--   - action accept: MarketAction:InvokeServer("respond", listingId,
+--     buyerId, {action="accept"})
+--   - harga publish: "fair price" = price/resale ratio ~1.0, step
+--     dibulatin $10/$100/$250/$500 tergantung besaran (GarageScreen).
+--
+-- ASUMSI yang BELUM 100% dikonfirmasi (field "threads" dari MarketFetch
+-- belum pernah ke-exercise di decomp sebelumnya -- kalau nggak ada,
+-- warn jelas di bawah biar ketauan harus cari remote lain):
+--   MarketFetch:InvokeServer() return table berisi field "threads"
+--   juga (sejalur dengan "listings"/"cash").
+--
+-- CONFIRMED runtime: publish() ride yang lagi hot ditolak server, error
+-- message: "This one's hot: the sheriff is still looking for it. Drive
+-- it and shake the cops before you can sell it". Field "hot" di
+-- gState.mine TIDAK ADA (udah dicek live dump), jadi deteksi hot pakai
+-- hasil error message publish() itu sendiri, bukan nebak field.
+--------------------------------------------------------------------
+
+-- bulatin harga ala GarageScreen: step $10/$100/$250/$500 tergantung besaran
+local function roundSellPrice(amount)
+	local step = amount < 1000 and 10
+		or amount < 10000 and 100
+		or amount < 30000 and 250
+		or 500
+	return math.max(step, math.floor(amount / step + 0.5) * step)
+end
+
+local function isHotErrorMsg(msg)
+	if type(msg) ~= "string" then
+		return false
+	end
+	local lower = msg:lower()
+	return lower:find("hot", 1, true) and lower:find("sheriff", 1, true)
+end
+
+-- CONFIRMED runtime (2026-12-19): server nolak publish starter ride
+-- dengan pesan "Your starter ride stays with you: it can't be sold" --
+-- ini PERMANEN, bukan kondisi sementara kayak hot, jadi ride ini harus
+-- di-skip selamanya, bukan di-retry.
+local function isUnsellableErrorMsg(msg)
+	if type(msg) ~= "string" then
+		return false
+	end
+	local lower = msg:lower()
+	return lower:find("can't be sold", 1, true) or lower:find("cant be sold", 1, true)
+		or (lower:find("starter", 1, true) and lower:find("stays with you", 1, true))
+end
+
+local function tryPublishOnce(rideId, resaleValue)
+	local price = roundSellPrice(resaleValue or 1)
+	local ok, success, err = pcall(function()
+		return MarketAction:InvokeServer("publish", rideId, price, "")
+	end)
+	if ok and success then
+		return true, price
+	end
+	local errMsg = tostring(err or success)
+	return false, errMsg, isHotErrorMsg(errMsg), isUnsellableErrorMsg(errMsg)
+end
+
+-- CFrame teleport ke langit/radius random -- udah ke-confirm aman di
+-- game ini. Dipake sebagai gerakan "shake cops" tiap iterasi retry
+-- publish, nggak pakai pathfinding/navmesh sama sekali.
+local function shakeCopsSimple(root)
+	local randomOffset = Vector3.new(
+		(math.random() - 0.5) * 400,
+		150 + math.random() * 100,
+		(math.random() - 0.5) * 400
+	)
+	root.CFrame = CFrame.new(root.Position + randomOffset)
+	root.AssemblyLinearVelocity = Vector3.zero
+end
+
+-- dipanggil HANYA kalau publish pertama ditolak krn hot. Spawn+naik
+-- (pake helper STAGE 2 yang sama), lalu shake cops + coba publish
+-- ulang tiap 2 detik sampai sukses atau timeout.
+local function escapeThenPublish(rideId, resaleValue)
+	if not spawnRide(rideId) then
+		warn("[auto_sell] spawnRide gagal (escape)")
+		return false
+	end
+
+	local model = waitForMyVehicle(rideId, CONFIG.spawnWaitTimeout)
+	if not model then
+		warn("[auto_sell] timeout nunggu vehicle model (escape)")
+		return false
+	end
+
+	local prompt = findDrivePrompt(model)
+	if not prompt then
+		warn("[auto_sell] drive prompt nggak ketemu (escape)")
+		return false
+	end
+
+	local targetPos = promptAnchorPos(prompt, model)
+	teleportToWorldPos(targetPos, 3)
+	triggerPrompt(prompt)
+	local ok, hum, seat = confirmSeated(model, 3)
+	if not ok then
+		teleportToWorldPos(targetPos, 3)
+		triggerPrompt(prompt)
+		ok, hum, seat = confirmSeated(model, 3)
+	end
+	if not ok then
+		warn("[auto_sell] gagal confirm duduk (escape)")
+		return false
+	end
+	local root = seat.AssemblyRootPart or seat
+
+	local t0 = os.clock()
+	while os.clock() - t0 < CONFIG.shakeCopsTimeout do
+		local published, priceOrErr, stillHot = tryPublishOnce(rideId, resaleValue)
+		if published then
+			dprint(("[auto_sell] ESCAPED, PUBLISHED %s seharga %s"):format(tostring(rideId), tostring(priceOrErr)))
+			return true, priceOrErr
+		end
+		if not stillHot then
+			warn("[auto_sell] publish gagal, bukan karena hot lagi: " .. tostring(priceOrErr))
+			return false
+		end
+		shakeCopsSimple(root)
+		task.wait(2)
+	end
+
+	warn("[auto_sell] timeout escape (" .. CONFIG.shakeCopsTimeout .. "s), masih hot terus")
+	return false
+end
+
+-- return: ok, priceOrErr, unsellable (true kalau ride ini PERMANEN nggak
+-- bisa dijual -- misal starter ride -- bukan kondisi sementara)
+local function publishListing(rideId, resaleValue)
+	local published, priceOrErr, hot, unsellable = tryPublishOnce(rideId, resaleValue)
+	if published then
+		dprint(("PUBLISHED %s seharga %s"):format(tostring(rideId), tostring(priceOrErr)))
+		return true, priceOrErr, false
+	end
+	if unsellable then
+		warn(("[auto_sell] %s nggak bisa dijual (starter ride / locked): %s"):format(tostring(rideId), tostring(priceOrErr)))
+		return false, priceOrErr, true
+	end
+	if hot then
+		dprint(("[auto_sell] %s lagi hot, escape dulu"):format(tostring(rideId)))
+		local ok, priceOrErr2 = escapeThenPublish(rideId, resaleValue)
+		return ok, priceOrErr2, false
+	end
+	warn(("[auto_sell] FAILED publish %s: %s"):format(tostring(rideId), tostring(priceOrErr)))
+	return false, priceOrErr, false
+end
+
+local function fetchThreads()
+	local ok, data = pcall(function()
+		return MarketFetch:InvokeServer()
+	end)
+	if not ok or type(data) ~= "table" then
+		return nil
+	end
+	return data.threads
+end
+
+-- cari thread "selling" buat listingId ini, lalu cari message.card
+-- type=="offer" yang masih open (belum dijawab).
+local function findOpenOfferThread(threads, listingId)
+	if type(threads) ~= "table" then
+		return nil
+	end
+	for _, thread in ipairs(threads) do
+		if thread.role == "selling" and thread.listingId == listingId then
+			for i = #thread.messages, 1, -1 do
+				local msg = thread.messages[i]
+				if msg.open and msg.card and msg.card.type == "offer" then
+					return thread, msg.card
+				end
+			end
+		end
+	end
+	return nil
+end
+
+local function acceptOffer(listingId, buyerId)
+	local ok, success, err = pcall(function()
+		return MarketAction:InvokeServer("respond", listingId, buyerId, { action = "accept" })
+	end)
+	if ok and success then
+		dprint(("[auto_sell] ACCEPTED offer listing=%s buyer=%s"):format(tostring(listingId), tostring(buyerId)))
+		return true
+	end
+	warn(("[auto_sell] FAILED accept listing=%s: %s"):format(tostring(listingId), tostring(err or success)))
+	return false
+end
+
+--------------------------------------------------------------------
+-- STAGE 6b: DELIVERY (BARU step 1-3, per instruksi 2026-12-19 --
+-- STOP DI SINI sampe dikonfirmasi lanjut, JANGAN ditambah step lain
+-- duluan):
+--   1. spawn ride yang mau diantar
+--   2. masuk ke ride itu
+--   3. ikutin NavBus route (arrow pathfinding) sampe sampai tujuan
+-- Belum ada: dropoff/confirm delivery ke server setelah sampai --
+-- itu next step kalau 1-3 ini udah confirmed jalan.
+--------------------------------------------------------------------
+
+-- sama persis helper-nya kayak STAGE 2 (spawn+enter buat buy-cycle),
+-- reused apa adanya -- cuma state yang beda (DELIVERY_SPAWNING/ENTERING
+-- bukan SPAWNING/ENTERING) biar kebaca jelas di console lagi tahap apa.
+local function runDeliverySpawnAndEnterStage(rideId)
+	setState(STATES.DELIVERY_SPAWNING)
+
+	if not spawnRide(rideId) then
+		setState(STATES.FAILED, "spawnRide gagal (delivery)")
+		return false
+	end
+
+	local vehicleModel = waitForMyVehicle(rideId, CONFIG.spawnWaitTimeout)
+	if not vehicleModel then
+		setState(STATES.FAILED, "timeout nunggu vehicle model (delivery)")
+		return false
+	end
+
+	local prompt = findDrivePrompt(vehicleModel)
+	if not prompt then
+		setState(STATES.FAILED, "drive prompt nggak ketemu (delivery)")
+		return false
+	end
+
+	setState(STATES.DELIVERY_ENTERING)
+
+	local targetPos = promptAnchorPos(prompt, vehicleModel)
+	teleportToWorldPos(targetPos, 3)
+	triggerPrompt(prompt)
+
+	local ok, hum, seat = confirmSeated(vehicleModel, 3)
+	if not ok then
+		-- retry sekali, sama kayak STAGE 2
+		teleportToWorldPos(targetPos, 3)
+		triggerPrompt(prompt)
+		ok, hum, seat = confirmSeated(vehicleModel, 3)
+	end
+
+	if not ok then
+		setState(STATES.FAILED, "gagal confirm duduk di kendaraan (delivery)")
+		return false
+	end
+
+	local root = seat.AssemblyRootPart or seat
+	return true, hum, seat, root
+end
+
+-- ikutin NavBus route sampe sampai tujuan -- SAMA PERSIS logic-nya
+-- kayak runDriveAndExitStage di STAGE 3, tapi BERHENTI begitu sampai
+-- tujuan -- belum exitCar, belum dropoff/confirm (itu next step).
+local function runDeliveryDriveStage(hum, seat, root)
+	setState(STATES.DELIVERY_DRIVING)
+
+	local t0 = os.clock()
+	while not hum.SeatPart and os.clock() - t0 < CONFIG.seatWait do
+		task.wait(0.2)
+	end
+	if not hum.SeatPart then
+		setState(STATES.FAILED, "SeatPart kosong sebelum drive delivery mulai")
+		return false
+	end
+
+	t0 = os.clock()
+	local pts = NavBus.routePoints()
+	while not (pts and #pts >= 2) and os.clock() - t0 < CONFIG.routeWait do
+		task.wait(0.5)
+		pts = NavBus.routePoints()
+	end
+	if not (pts and #pts >= 2) then
+		setState(STATES.FAILED, "route GPS delivery nggak muncul")
+		return false
+	end
+
+	local lastRoute = pts
+	local routeLost = false
+	local conn, done, arrived = nil, false, false
+	local started = os.clock()
+
+	local function finish(reason)
+		if done then
+			return
+		end
+		done = true
+		if conn then
+			conn:Disconnect()
+		end
+		pcall(function()
+			local v = root.AssemblyLinearVelocity
+			root.AssemblyLinearVelocity = Vector3.new(0, v.Y, 0)
+		end)
+		dprint("[delivery] " .. reason)
+	end
+
+	conn = RunService.Heartbeat:Connect(function(dt)
+		local route = NavBus.routePoints()
+		if route and #route >= 2 then
+			lastRoute = route
+		else
+			route = lastRoute
+			if not routeLost then
+				routeLost = true
+				dprint("[delivery] route di-clear game, lanjut pake route terakhir")
+			end
+		end
+
+		if hum.SeatPart ~= seat or not seat.Parent then
+			finish("keluar dari mobil (nggak terduga)")
+			return
+		end
+		if os.clock() - started > CONFIG.maxDriveTime then
+			finish("timeout drive delivery")
+			return
+		end
+
+		local pos = root.Position
+		local distEnd = (flat(route[#route]) - flat(pos)).Magnitude
+		if distEnd <= CONFIG.arriveDist then
+			arrived = true
+			finish("sampai tujuan delivery")
+			return
+		end
+
+		local dir = flat(pickTarget(route, pos) - pos)
+		if dir.Magnitude < 0.1 then
+			return
+		end
+		dir = dir.Unit
+
+		local fwd = flat(seat.CFrame.LookVector)
+		if fwd.Magnitude < 0.1 then
+			return
+		end
+		fwd = fwd.Unit
+
+		local ang = math.atan2(fwd:Cross(dir).Y, fwd:Dot(dir))
+		local step = math.clamp(ang, -CONFIG.turnRate * dt, CONFIG.turnRate * dt)
+		local cf = root.CFrame
+		root.CFrame = CFrame.new(cf.Position) * CFrame.Angles(0, step, 0) * cf.Rotation
+
+		local speed = CONFIG.speed * math.clamp(1 - math.abs(ang) / math.rad(90), CONFIG.minSpeedFactor, 1)
+		speed = math.min(speed, math.max(distEnd * 1.2, CONFIG.minSpeed))
+
+		local look = flat(seat.CFrame.LookVector).Unit
+		local vy = root.AssemblyLinearVelocity.Y
+		root.AssemblyLinearVelocity = Vector3.new(look.X * speed, vy, look.Z * speed)
+	end)
+
+	while not done do
+		task.wait(0.2)
+	end
+
+	if not arrived then
+		setState(STATES.FAILED, "drive delivery berhenti sebelum sampai tujuan")
+		return false
+	end
+
+	-- STOP DI SINI DULU -- sampai tujuan delivery confirmed, tapi
+	-- dropoff/confirm ke server BELUM diimplementasi. Next step kalau
+	-- 1-3 ini udah ketest jalan bener.
+	dprint("[delivery] sampai di titik tujuan -- step dropoff/confirm belum diimplementasi, berhenti di sini")
+	setState(STATES.FAILED, "sampai tujuan delivery, nunggu step dropoff/confirm (belum diimplementasi)")
+	return true
+end
+
+-- STAGE 6b (DeliveryDriver/CarrierRig/DeliveryLane/DeliveryScene) RECON
+-- SELESAI, KESIMPULAN: fungsi-fungsi ini BUKAN delivery buat listing
+-- jual (sellRide) -- itu cutscene "truk nganterin mobil baru yang KITA
+-- BELI dari dealer" (soundtrack engine/brakes/winch, voice "Your new
+-- vehicle is here!"). Nggak ada hubungannya sama sell flow sama
+-- sekali. runDeliveryFlow() / runDeliverySpawnAndEnterStage() /
+-- runDeliveryDriveStage() di atas DIHAPUS dari dipakai lagi di sini --
+-- kalau mau dipakai lagi, itu buat flow "beli dari dealer", bukan jual.
+--
+-- sellRide: fungsi INDEPENDEN, bisa dipanggil kapan aja (termasuk di
+-- luar siklus buy-drive-inspect-COD), KARENA publish() terkonfirmasi
+-- tidak butuh syarat fisik (posisi/naik kendaraan) kecuali kalau hot
+-- (lihat escapeThenPublish). Jadi stage SPAWNING_OWNED/ENTERING_OWNED
+-- yang lama DIHAPUS dari jalur sell (itu asumsi awal yang salah).
+--
+-- ALUR GAME CONFIRMED (2026-12-19): listing -> ada yang beli -> kita
+-- ACCEPT. `card.delivery` ({trailer, spotName, bonus, why}) CONFIRMED
+-- cuma field informasional nempel di card offer/counter/deal (lokasi
+-- antar kalau mobil rusak/non-roadworthy) -- bukan syarat/blocker buat
+-- accept, dan bukan juga trigger buat jalanin drive-flow apapun.
+--
+-- SCOPE SEKARANG (per keputusan user): CUMA auto-accept. Counter-offer
+-- (via respond action="counter", CONFIRMED ada di MarketClient.MarketApp
+-- .DealsPage._send) SENGAJA belum diimplementasi -- selalu accept
+-- langsung begitu ketemu offer. findOpenOfferThread() cuma nyari card
+-- type=="offer", jadi kalau buyer re-counter (card type=="counter")
+-- setelah ditolak, auto-accept TIDAK bakal nangkep itu dan diem nunggu
+-- offer baru -- known limitation, bukan bug, sejalan sama scope.
+--
+-- return: ok, soldPrice, unsellable (true kalau ride ini PERMANEN
+-- nggak bisa dijual, misal starter ride -- caller harus skip ride ini
+-- selamanya, bukan retry)
+local function sellRide(rideId, resaleValue)
+	if not setState(STATES.AUTO_SELLING) then
+		warn("[auto_sell] batal: transisi AUTO_SELLING ditolak dari state " .. flow.state)
+		return false
+	end
+
 	local published, price, unsellable = publishListing(rideId, resaleValue)
 	if not published then
-		return false, nil, unsellable
+		setState(STATES.FAILED, unsellable and "ride nggak bisa dijual (starter/locked)" or "publish gagal")
+		return false, nil, false, unsellable
 	end
 
 	-- cari listingId hasil publish (dari listing kita sendiri di garage/market state)
+	-- CATATAN: field "listingId" di gState.mine BELUM confirmed ada --
+	-- perlu live-test abis publish sukses buat verify nama field aslinya.
 	local gState = fetchGarageState()
 	local listingId = nil
 	if gState and type(gState.mine) == "table" then
@@ -695,71 +1477,65 @@ function AutoSell.sellRide(rideId, resaleValue)
 		end
 	end
 	if not listingId then
-		warn("[auto_sell] listingId nggak ketemu setelah publish")
+		setState(STATES.FAILED, "listingId nggak ketemu setelah publish")
 		return false
 	end
 
 	local t0 = os.clock()
-	while os.clock() - t0 < CONFIG.maxWaitForOffer do
-		local thread, card = findOpenOfferThread(listingId)
-		if thread and card then
-			-- SKIP varian trailer: flow fisik "naikin ride ke trailer
-			-- sendiri, strap, lalu drive trailer-nya" terlalu kompleks
-			-- buat diotomasi sekarang (field strap/hitch belum
-			-- confirmed). Auto-decline biar listing tetap kebuka buat
-			-- offer lain yang lebih simpel, bukan macet nungguin ride
-			-- ini doang.
-			if card.delivery and card.delivery.trailer then
-				dprint(("SKIP offer trailer-delivery listing=%s -- auto-decline, nunggu offer lain"):format(tostring(listingId)))
-				declineOffer(listingId, thread.buyerId)
-				task.wait(0.5)
-				continue
-			end
-
-			if not acceptOffer(listingId, thread.buyerId) then
-				return false
-			end
-
-			-- delivery non-trailer: CONFIRMED runtime server otomatis
-			-- set NavBus destination begitu accept sukses -- cukup
-			-- drive ride itu sendiri ke spotName buyer.
-			if card.delivery then
-				dprint(("delivery diperlukan ke %s"):format(tostring(card.delivery.spotName)))
-				if not runDeliveryToSpot(rideId) then
-					warn("[auto_sell] delivery flow gagal, ride udah ke-accept tapi belum keantar")
-					return false
-				end
-			end
-
-			return true, card.amount, false
+	while os.clock() - t0 < CONFIG.maxDriveTime do
+		local threads = fetchThreads()
+		if threads == nil then
+			warn("[auto_sell] FATAL: field 'threads' nggak ada di hasil MarketFetch -- asumsi salah, perlu recon remote lain")
+			setState(STATES.FAILED, "threads data nggak ketemu")
+			return false
 		end
 
-		-- cukup cepat krn baca cache lokal (bukan network round-trip
-		-- kayak invoke MarketFetch tiap iterasi)
-		task.wait(0.5)
+		local thread, card = findOpenOfferThread(threads, listingId)
+		if thread and card then
+			-- accept LANGSUNG, apapun isi card.delivery -- lihat catatan
+			-- di atas sellRide(). Belum ada counter-offer dulu (next step
+			-- terpisah), dan belum ada handle post-accept buat
+			-- delivery/hot-ride (next step terpisah juga).
+			if acceptOffer(listingId, thread.buyerId) then
+				setState(STATES.DONE)
+				return true, card.amount, false
+			else
+				setState(STATES.FAILED, "accept offer gagal")
+				return false
+			end
+		end
+
+		task.wait(2)
 	end
 
-	warn("[auto_sell] timeout nunggu offer masuk")
+	setState(STATES.FAILED, "timeout nunggu offer masuk")
 	return false
 end
 
 -- ride yang udah CONFIRMED nggak bisa dijual sama sekali (starter ride
--- dkk) -- diinget permanen biar nggak dicoba-coba lagi tiap siklus.
-AutoSell.unsellableRideIds = {}
+-- dkk) -- diinget permanen biar nggak dicoba-coba lagi tiap siklus
+-- (sebelumnya: sellOneRideFromGarage selalu milih ride pertama yang
+-- belum listing, jadi kalau itu starter ride, dia infinite-loop nyoba
+-- jual ride yang sama yang emang dari awal nggak akan pernah bisa
+-- dijual, dan buying ikut keblok selamanya).
+local unsellableRideIds = {}
 
 -- jual SATU ride dari garage (yang masih available, belum di-listing,
--- dan belum confirmed unsellable) supaya ada slot kosong.
--- return: ok, soldPrice
-function AutoSell.sellOneRideFromGarage()
+-- dan belum confirmed unsellable) supaya ada slot kosong. Dipanggil
+-- independen kapan garage dideteksi penuh -- TIDAK terikat ke siklus
+-- buy-drive-inspect-COD yang baru selesai.
+local function sellOneRideFromGarage()
 	local gState = fetchGarageState()
 	if not gState or type(gState.mine) ~= "table" then
 		warn("[auto_sell] fetchGarageState gagal, skip sell")
 		return false
 	end
 
+	-- pilih ride yang belum di-listing (listingId nil), punya resale
+	-- value, dan belum ketahuan unsellable
 	local target = nil
 	for _, ride in ipairs(gState.mine) do
-		if not ride.listingId and not AutoSell.unsellableRideIds[ride.id] then
+		if not ride.listingId and not unsellableRideIds[ride.id] then
 			target = ride
 			break
 		end
@@ -771,29 +1547,83 @@ function AutoSell.sellOneRideFromGarage()
 	end
 
 	local resaleValue = target.resale or target.deal or 1
-	local ok, price, unsellable = AutoSell.sellRide(target.id, resaleValue)
+	local ok, price, unsellable = sellRide(target.id, resaleValue)
 	if unsellable then
-		AutoSell.unsellableRideIds[target.id] = true
-		dprint(("%s ditandai permanent-unsellable, nggak akan dicoba lagi"):format(tostring(target.id)))
+		unsellableRideIds[target.id] = true
+		dprint(("[auto_sell] %s ditandai permanent-unsellable, nggak akan dicoba lagi"):format(tostring(target.id)))
 	end
 	return ok, price
 end
 
--- loop terus-menerus jual ride yang nganggur, dipanggil standalone
--- (misal lewat require + .start() dari script lain).
-function AutoSell.start()
+--------------------------------------------------------------------
+-- MAIN: LOOP tiap siklus flip (buy -> drive -> inspect -> COD). Kalau
+-- di siklus manapun BUYING gagal -- baik spesifik garage penuh (dari
+-- tryBuy ditolak server) MAUPUN cuma "nggak ada listing yang cocok"
+-- (pickBestListing gagal duluan SEBELUM sempet nyoba beli, jadi
+-- garage-full detection dari tryBuy nggak pernah ke-trigger walau
+-- garage emang penuh) -- sell jalan SEKARANG JUGA (independen, bukan
+-- nempel nunggu siklus sebelumnya kelar), baru retry BUYING lagi.
+-- sellOneRideFromGarage() sendiri aman dipanggil "coba-coba": kalau
+-- emang nggak ada ride nganggur yang bisa dijual, dia cuma warn dan
+-- nggak ngapa-ngapain lagi.
+--
+-- Reset state balik ke BUYING TIDAK dilakukan manual di sini lagi --
+-- setiap stage yang gagal udah berhenti di state FAILED/DONE sendiri,
+-- dan runBuyStage() di awal siklus berikutnya yang akan transisi
+-- FAILED/DONE -> BUYING. Manual reset di sini dulu nyebabin double
+-- transisi ke BUYING (sekali di sini, sekali lagi di runBuyStage),
+-- jadinya spam "INVALID TRANSITION BUYING -> BUYING, diblokir" di
+-- console tiap siklus gagal (harmless ke jalannya script, tapi nyepam
+-- log) -- flip_flow.lua jalan terus selama script aktif -- bukan
+-- sekali jalan terus selesai.
+--------------------------------------------------------------------
+
+local function runOneFlipCycle()
+	local bought, garageFull = runBuyStage()
+
+	if not bought then
+		if garageFull then
+			dprint("garage penuh (confirmed dari server), auto-sell dulu sebelum lanjut beli")
+		else
+			dprint("[flip_flow] GAGAL di BUYING: " .. tostring(flow.failReason) .. " -- coba sell ride nganggur dulu, sapa tau emang garage-nya penuh")
+		end
+		sellOneRideFromGarage()
+		return
+	end
+
+	local ok, hum, seat, root = runSpawnAndEnterStage(bought)
+	if not ok then
+		warn("[flip_flow] GAGAL: " .. tostring(flow.failReason))
+		return
+	end
+
+	ok = runDriveAndExitStage(hum, seat, root)
+	if not ok then
+		warn("[flip_flow] GAGAL: " .. tostring(flow.failReason))
+		return
+	end
+
+	ok = runInspectStage()
+	if not ok then
+		warn("[flip_flow] GAGAL: " .. tostring(flow.failReason))
+		return
+	end
+
+	local confirmOk = runBuyConfirmStage(bought.id)
+	if not confirmOk then
+		warn("[flip_flow] GAGAL di BUYING_CONFIRM: " .. tostring(flow.failReason))
+		return
+	end
+
+	setState(STATES.DONE)
+	dprint("siklus flip selesai (ride masuk garage, belum di-sell)")
+end
+
+local function main()
 	while true do
-		AutoSell.sellOneRideFromGarage()
-		task.wait(2)
+		runOneFlipCycle()
+		task.wait(1)
 	end
 end
 
---------------------------------------------------------------------
--- BOOTSTRAP: kalau file ini di-run LANGSUNG di executor (bukan
--- di-require dari script lain), module doang nggak ngapa-ngapain --
--- cuma balikin tabel AutoSell. Baris ini yang BENERAN mulai loop jual
--- ride nganggur terus-menerus begitu script dijalankan.
---------------------------------------------------------------------
-task.spawn(AutoSell.start)
-
-return AutoSell
+main()
