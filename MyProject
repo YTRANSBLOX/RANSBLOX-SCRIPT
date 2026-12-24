@@ -1,0 +1,575 @@
+-- build_a_crypto.lua v2.0
+local env = getgenv()
+if env.StopFarm then pcall(env.StopFarm) end
+
+local Players = game:GetService("Players")
+local ReplicatedStorage = game:GetService("ReplicatedStorage")
+local HttpService = game:GetService("HttpService")
+local VirtualUser = game:GetService("VirtualUser")
+local LP = Players.LocalPlayer
+
+-- ================= REMOTES & CONFIG =================
+local Net = ReplicatedStorage:WaitForChild("Net", 10)
+local Config = require(ReplicatedStorage:WaitForChild("Shared"):WaitForChild("Config", 10))
+
+local remoteCache = {}
+local function fire(name, ...)
+	local remote = remoteCache[name] or (Net and Net:WaitForChild(name, 5))
+	if not remote then
+		warn(`[remote] {name} nggak ketemu`)
+		return
+	end
+	remoteCache[name] = remote
+	remote:FireServer(...)
+end
+
+-- Argumen BELUM di-recon. Isi function kalau udah ketauan.
+local UNVERIFIED = {
+	MoveUp = nil, -- pindah ruangan
+	Rigbots = nil, -- beli / aktifin bot
+}
+
+-- ================= SETTINGS =================
+local FILE = "build_a_crypto.json"
+local DEFAULTS = {
+	AutoLoad = true, AntiAFK = true,
+	Sell = false, MinCoins = 20, Maintain = false, Box = false,
+	Breaker = false, Margin = 12, Cooling = false, LostDrive = false,
+	Mode = "Auto Expand Slots", Strategy = "Best Rate",
+	Buy = false, Assemble = false, Rigbots = false, Reserve = 0,
+	Room = false,
+}
+local Settings = table.clone(DEFAULTS)
+
+local function saveConfig()
+	if not writefile then return false end
+	return (pcall(writefile, FILE, HttpService:JSONEncode(Settings)))
+end
+
+local function loadConfig()
+	if not (readfile and isfile and isfile(FILE)) then return end
+	local ok, data = pcall(function() return HttpService:JSONDecode(readfile(FILE)) end)
+	if not ok or type(data) ~= "table" then return end
+	if data.AutoLoad == false then
+		Settings.AutoLoad = false
+		return
+	end
+	for key, default in DEFAULTS do
+		if type(data[key]) == type(default) then Settings[key] = data[key] end
+	end
+end
+loadConfig()
+
+-- ================= STATE =================
+local alive, home = true, nil
+local state, lastFire, connections = {}, {}, {}
+
+local function bind(signal, fn)
+	connections[#connections + 1] = signal:Connect(fn)
+end
+
+bind(Net:WaitForChild("State").OnClientEvent, function(...)
+	local args = table.pack(...)
+	for i = 1, args.n do
+		local data = args[i]
+		if type(data) ~= "table" then continue end
+		if data.Items and data.Line and data.Room then
+			table.clear(state) -- snapshot penuh
+		end
+		for key, value in data do state[key] = value end
+	end
+end)
+
+local function stateReady()
+	return state.Items ~= nil and state.Line ~= nil and state.Room ~= nil
+end
+
+local function ready(key, cooldown)
+	if os.clock() - (lastFire[key] or 0) < cooldown then return false end
+	lastFire[key] = os.clock()
+	return true
+end
+
+local function waitFor(predicate, timeout)
+	local deadline = os.clock() + (timeout or 2)
+	while alive and os.clock() < deadline do
+		if predicate() then return true end
+		task.wait(0.1)
+	end
+	return false
+end
+
+local function cash()
+	return (LP:GetAttribute("Cash") or 0) - Settings.Reserve
+end
+
+local function getFarm()
+	return workspace:FindFirstChild(`Farm_{LP.UserId}`)
+end
+
+local function getModel(index)
+	local farm = getFarm()
+	for _, child in farm and farm:GetChildren() or {} do
+		if child:GetAttribute("Index") == index then return child end
+	end
+	return nil
+end
+
+local function goTo(position)
+	local char = LP.Character
+	if not char or not char:FindFirstChild("HumanoidRootPart") then return false end
+	home = home or char:GetPivot()
+	char:PivotTo(CFrame.new(position + Vector3.new(0, 3, 3)))
+	task.wait(0.35)
+	return true
+end
+
+local function goHome()
+	if home and LP.Character then LP.Character:PivotTo(home) end
+	home = nil
+end
+
+-- ================= ANALISA =================
+local function room()
+	return Config.room(state)
+end
+
+local function simulate(items, line)
+	return Config.sim(items or state.Items, room(), line or state.Line, 1)
+end
+
+local function powerLimit(sim)
+	return sim.max * (1 - Settings.Margin / 100)
+end
+
+local function withItem(index, changes)
+	local items = table.clone(state.Items)
+	local copy = table.clone(items[index])
+	for key, value in changes do copy[key] = value end
+	items[index] = copy
+	return items
+end
+
+local function withPart(index, item)
+	local rig = state.Items[index]
+	local p, g, m = table.clone(rig.p or {}), table.clone(rig.g or {}), table.clone(rig.m or {})
+	if item.kind == "Card" then
+		g[Config.cardSlot(rig, item.id)] = item.id
+	else
+		local _, maxRams = Config.holds(rig)
+		if item.slot == "Ram" and p.Ram and #Config.rams(rig) < maxRams then
+			table.insert(m, item.id)
+		else
+			p[item.kind == "Loop" and "Loop" or item.slot] = item.id
+		end
+	end
+	return withItem(index, { p = p, g = g, m = m })
+end
+
+local function ownedParts()
+	local owned = {}
+	for id, n in state.Stock or {} do
+		if n > 0 then owned[id] = true end
+	end
+	for _, id in state.Bag or {} do owned[id] = true end
+	if state.Hand then owned[state.Hand] = true end
+	return owned
+end
+
+local function incoming(id)
+	if (state.Box or {})[id] then return true end
+	for _, way in state.Way or {} do
+		if table.find(way.ids, id) then return true end
+	end
+	return false
+end
+
+local function findInstall()
+	for id in ownedParts() do
+		for key, rig in state.Items do
+			if Config.byId[id] and Config.better(rig, id) then
+				return tonumber(key) or key, id
+			end
+		end
+	end
+	return nil
+end
+
+local function hasPending()
+	return next(state.Box or {}) ~= nil or next(state.Way or {}) ~= nil or findInstall() ~= nil
+end
+
+local function findSpot(id)
+	if #state.Items >= Config.MOST then return nil end
+	local x, z, r = Config.firstSpot(room(), state, id)
+	local ok, stack = Config.fits(room(), state.Items, id, x, z, r)
+	if ok and stack == 0 then return x, z, r end
+	return nil
+end
+
+local function buy(id, qty)
+	local price = id == "Kit" and Config.KIT_PRICE or Config.byId[id].price
+	if cash() < price or not ready("buy", 8) then return end
+	fire("Buy", id, qty or 1)
+end
+
+local function buyLine()
+	if state.Line >= Config.ROOMS[state.Room].lines then return end
+	if cash() >= Config.POWER[state.Line + 1].price and ready("line", 8) then
+		fire("Line")
+	end
+end
+
+-- ================= MODULES =================
+local Sell = {}
+function Sell.tick()
+	if (LP:GetAttribute("Coins") or 0) >= Settings.MinCoins and ready("sell", 5) then
+		fire("Sell")
+	end
+end
+
+local Delivery = {}
+function Delivery.tick()
+	local farm = getFarm()
+	local box = farm and farm:FindFirstChild("Delivery")
+	if box and next(state.Box or {}) and ready("box", 10) and goTo(box:GetPivot().Position) then
+		fire("CutBox")
+		task.wait(1)
+		fire("OpenBox")
+		task.wait(0.5)
+	end
+end
+
+local Maintain = {}
+function Maintain.tick()
+	local farm = getFarm()
+	for _, model in farm and farm:GetChildren() or {} do
+		local index = model:GetAttribute("Index")
+		if not index then continue end
+		local action = model:GetAttribute("Jam") and "Fix"
+			or ((model:GetAttribute("Dust") or 0) >= 0.5 and "Clean")
+		if action and ready(action .. index, 8) and goTo(model:GetPivot().Position) then
+			fire(action, index)
+			task.wait(0.35)
+		end
+	end
+end
+
+local Breaker = {}
+function Breaker.tick()
+	if state.Trip and ready("reset", 5) then fire("Reset") end
+end
+
+-- nyalain satu rig per tick, cuma kalau daya aman
+local function powerOne(limit)
+	for key, rig in state.Items do
+		local index = tonumber(key) or key
+		if not Config.rig(rig) or rig.on or not rig.to or #Config.missing(rig) > 0 then continue end
+		if simulate(withItem(key, { on = true })).want <= limit and ready(`power{index}`, 10) then
+			fire("Power", index)
+			return
+		end
+	end
+end
+
+local LostDrive = {}
+function LostDrive.tick()
+	if state.Trip then return end
+	for _, rig in state.Items do
+		if Config.rig(rig) and rig.on then return end
+	end
+	powerOne(simulate().max)
+end
+
+local function plugItem(key, item)
+	local farm = getFarm()
+	local origin = farm and farm:GetAttribute("Origin")
+	local index = tonumber(key) or key
+	local model = getModel(index)
+	if not (origin and model) then return false end
+
+	local def = Config.byId[item.id]
+	for _, source in Config.sources(room(), state.Items) do
+		if source.id == item.k or (source.strip and (def.kind == "Strip" or not source.strip.to)) then continue end
+		local _, free = Config.free(state.Items, source, item)
+		if free == 0 or not Config.reaches(room(), item, source, state.Cable) then continue end
+
+		local test = simulate(withItem(key, { to = source.id, o = 1, on = true }))
+		if test.want > powerLimit(test) or test.strips > simulate().strips then continue end
+
+		if not goTo(model:GetPivot().Position) then return false end
+		fire("Plug", index, "hand")
+		if not waitFor(function() return state.Lead == item.k end) then return false end
+		goTo((origin * source.cf).Position)
+		fire("Plug", index, source.id)
+		if waitFor(function() return state.Items[key] and state.Items[key].to ~= nil end) then return true end
+		fire("Plug", index, nil)
+		return false
+	end
+	return false
+end
+
+local function plugWhere(filter)
+	for key, item in state.Items do
+		if Config.needsPlug(item) and not item.to and filter(Config.byId[item.id]) and ready(`plug{key}`, 15) then
+			plugItem(key, item)
+			return
+		end
+	end
+end
+
+local function placeOwned(id)
+	if not ((state.Stock or {})[id] or 0 > 0) then return false end
+	local x, z, r = findSpot(id)
+	if x and ready("place", 8) then
+		fire("Place", id, x, z, r)
+		return true
+	end
+	return false
+end
+
+local Cooling = {}
+function Cooling.tick()
+	plugWhere(function(def) return def.kind == "Cooling" end)
+	if simulate().hot <= 0.7 then return end
+	if ((state.Stock or {}).DeskFan or 0) > 0 then
+		placeOwned("DeskFan")
+	elseif not incoming("DeskFan") then
+		buy("DeskFan")
+	end
+end
+
+local Assembler = {}
+function Assembler.tick()
+	if placeOwned("Frame") then return end
+
+	local index, id = findInstall()
+	local model = index and getModel(index)
+	if model and ready(`install{index}{id}`, 10) and goTo(model:GetPivot().Position) then
+		if state.Hand ~= id then fire("Hold", id) end
+		if waitFor(function() return state.Hand == id end) then
+			fire("Install", index, id)
+			waitFor(function() return state.Hand ~= id end)
+		end
+		return
+	end
+
+	plugWhere(function(def) return def.kind ~= "Cooling" end)
+	if not state.Trip then powerOne(powerLimit(simulate())) end
+end
+
+local function tryUpgrade()
+	local base = simulate().rate
+	local best
+
+	local function consider(id, price, items, line)
+		local result = simulate(items, line)
+		local gain = result.rate - base
+		if gain <= 0 or result.want > powerLimit(result) then return end
+		local score
+		if Settings.Strategy == "Payback" then
+			score = gain / price
+		elseif price <= cash() then
+			score = gain
+		end
+		if score and (not best or score > best.score) then
+			best = { id = id, score = score }
+		end
+	end
+
+	for key, rig in state.Items do
+		for _, item in Config.ITEMS do
+			local isPart = item.kind == "Card" or item.kind == "Part" or item.kind == "Loop"
+			if isPart and (not item.room or state.Room >= item.room) and Config.better(rig, item.id) then
+				consider(item.id, item.price, withPart(key, item))
+			end
+		end
+		task.wait()
+	end
+
+	if state.Line < Config.ROOMS[state.Room].lines then
+		consider("Line", Config.POWER[state.Line + 1].price, state.Items, state.Line + 1)
+	end
+
+	if not best then return end
+	if best.id == "Line" then buyLine() else buy(best.id) end
+end
+
+local function tryExpand()
+	for _, rig in state.Items do
+		if not Config.rig(rig) then continue end
+		local missing = Config.missing(rig)[1]
+		if missing then
+			if not incoming(missing) then buy(missing) end
+			return true
+		end
+	end
+
+	if not findSpot("Frame") then return false end
+	local sim = simulate()
+	if sim.want + 40 + Config.byId.Gpu1.watts > powerLimit(sim) then
+		if state.Line >= Config.ROOMS[state.Room].lines then return false end
+		buyLine()
+		return true
+	end
+	buy("Kit")
+	return true
+end
+
+local Buyer = {}
+function Buyer.tick()
+	if hasPending() then return end
+	if Settings.Mode == "Auto Expand Slots" and tryExpand() then return end
+	tryUpgrade()
+end
+
+local Expansion = {}
+function Expansion.tick()
+	local nextRoom = Config.ROOMS[state.Room + 1]
+	if not nextRoom or findSpot("Frame") then return end
+
+	-- game minta semua build piece ruangan selesai sebelum pindah
+	local piece = Config.open(state)[1]
+	if piece then
+		if cash() >= piece.price and ready("piece", 8) then fire("Build", piece.id) end
+	elseif cash() >= nextRoom.price and UNVERIFIED.MoveUp and ready("move", 30) then
+		UNVERIFIED.MoveUp()
+	end
+end
+
+local Rigbots = {}
+function Rigbots.tick()
+	if UNVERIFIED.Rigbots and ready("bots", 30) then UNVERIFIED.Rigbots() end
+end
+
+-- ================= SCHEDULER (1 thread = nggak rebutan) =================
+local MODULES = {
+	{ key = "Breaker", module = Breaker, every = 2, needsState = true },
+	{ key = "Sell", module = Sell, every = 2 },
+	{ key = "Box", module = Delivery, every = 5, needsState = true },
+	{ key = "Maintain", module = Maintain, every = 3 },
+	{ key = "LostDrive", module = LostDrive, every = 5, needsState = true },
+	{ key = "Cooling", module = Cooling, every = 8, needsState = true },
+	{ key = "Assemble", module = Assembler, every = 3, needsState = true },
+	{ key = "Buy", module = Buyer, every = 10, needsState = true },
+	{ key = "Room", module = Expansion, every = 15, needsState = true },
+	{ key = "Rigbots", module = Rigbots, every = 30, needsState = true },
+}
+
+task.spawn(function()
+	while alive do
+		for _, entry in MODULES do
+			if not alive then break end
+			local due = os.clock() >= (entry.nextRun or 0)
+			if Settings[entry.key] and due and (not entry.needsState or stateReady()) then
+				entry.nextRun = os.clock() + entry.every
+				local ok, err = pcall(entry.module.tick)
+				if not ok then warn(`[{entry.key}] {err}`) end
+			end
+		end
+		goHome()
+		task.wait(0.5)
+	end
+end)
+
+bind(LP.Idled, function()
+	if not Settings.AntiAFK then return end
+	VirtualUser:CaptureController()
+	VirtualUser:ClickButton2(Vector2.zero)
+end)
+
+-- ================= UI (WindUI) =================
+local WindUI = loadstring(game:HttpGet("https://raw.githubusercontent.com/YTRANSBLOX/RANSBLOX-SCRIPT/refs/heads/main/maingui.lua"))()
+
+local Window = WindUI:CreateWindow({
+	Title = "Build A Crypto", Author = "Ransblox Scripts", Icon = "youtube",
+	NewElements = true, Folder = "Build A Crypto", Size = UDim2.fromOffset(560, 360),
+	ToggleKey = Enum.KeyCode.RightControl,
+})
+
+local function set(key, value)
+	Settings[key] = value
+	saveConfig()
+end
+
+local elements = {}
+local function toggle(tab, key, title, desc)
+	elements[key] = tab:Toggle({
+		Title = title, Desc = desc, Value = Settings[key],
+		Callback = function(v) set(key, v) end,
+	})
+end
+
+local function slider(tab, key, title, min, max, step)
+	elements[key] = tab:Slider({
+		Title = title, Step = step,
+		Value = { Min = min, Max = max, Default = Settings[key] },
+		Callback = function(v) set(key, tonumber(v) or DEFAULTS[key]) end,
+	})
+end
+
+local function dropdown(tab, key, title, values)
+	elements[key] = tab:Dropdown({
+		Title = title, Values = values, Value = Settings[key],
+		Callback = function(v)
+			if type(v) == "table" then v = v.Title or v[1] end
+			set(key, v)
+		end,
+	})
+end
+
+local main = Window:Tab({ Title = "Main Farm", Icon = "cpu" })
+toggle(main, "Sell", "Auto-Sell Rigbits")
+slider(main, "MinCoins", "Jual kalau Rigbits minimal", 1, 1000, 1)
+toggle(main, "Breaker", "Smart Breaker Guard", "Reset breaker yang trip")
+slider(main, "Margin", "Safety margin daya (%)", 10, 15, 1)
+toggle(main, "Cooling", "Auto-Cooling", "Colok pendingin, beli Box Fan kalau panas")
+toggle(main, "LostDrive", "Lost Drive Mode", "Jaga minimal 1 rig nyala")
+toggle(main, "Maintain", "Auto Fix & Clean")
+toggle(main, "Box", "Auto Open Box")
+
+local build = Window:Tab({ Title = "Smart Build", Icon = "hammer" })
+dropdown(build, "Mode", "Mode Build", { "Auto Expand Slots", "Auto Upgrade Parts" })
+dropdown(build, "Strategy", "Strategi Beli", { "Best Rate", "Payback" })
+toggle(build, "Buy", "Auto-Buy Best Part")
+toggle(build, "Assemble", "Smart Assembler & Plug-In")
+toggle(build, "Rigbots", "Auto-Rigbots", "Belum aktif: remote belum di-recon")
+slider(build, "Reserve", "Sisain Cash", 0, 10000, 100)
+
+local expansion = Window:Tab({ Title = "Expansion", Icon = "building-2" })
+toggle(expansion, "Room", "Auto-Upgrade Room", "Build piece jalan, pindah ruangan belum aktif")
+
+local misc = Window:Tab({ Title = "Config & Misc", Icon = "settings" })
+toggle(misc, "AutoLoad", "Auto-Load on Execute")
+toggle(misc, "AntiAFK", "Anti-AFK")
+misc:Button({
+	Title = "Save Config",
+	Callback = function()
+		WindUI:Notify({ Title = "Config", Content = saveConfig() and "Tersimpan" or "Gagal simpan", Duration = 2 })
+	end,
+})
+misc:Button({
+	Title = "Reset Config",
+	Callback = function()
+		for key, default in DEFAULTS do
+			local element = elements[key]
+			if element then
+				pcall(function()
+					if key == "Mode" or key == "Strategy" then element:Select(default) else element:Set(default) end
+				end)
+			end
+			Settings[key] = default
+		end
+		saveConfig()
+	end,
+})
+
+local function unload()
+	if not alive then return end
+	alive = false
+	for _, connection in connections do connection:Disconnect() end
+	pcall(function() Window:Destroy() end)
+	env.StopFarm = nil
+end
+env.StopFarm = unload
+misc:Button({ Title = "Unload Script", Callback = unload })
